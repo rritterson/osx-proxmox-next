@@ -567,6 +567,7 @@ def test_bash_kext_prefixes_match_python(bash_text: str) -> None:
 
 def test_bash_creation_is_blocked_before_host_changes(bash_text):
     gate = bash_text.index('msg_error "New VM installation requires the pinned Python installer')
+    assert bash_text.index('if whiptail --backtitle "OSX Proxmox Next" --title "macOS VM"') > gate
     assert bash_text.index("check_dependencies\nensure_ignore_msrs\nstart_script", gate) > gate
     assert "falling back to prebuilt ISO" not in bash_text
 

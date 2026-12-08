@@ -157,7 +157,7 @@ def _add_download_subparser(sub: argparse._SubParsersAction) -> None:
     dl.add_argument("--recovery-dmg", type=Path, help="Stage a local Apple DMG instead of downloading")
     dl.add_argument("--recovery-chunklist", type=Path, help="Signed Apple chunklist for the local DMG")
     dl.add_argument("--force", action="store_true",
-                    help="Ignore cached OpenCore ISO and re-download the newest one")
+                    help="Require a fresh OpenCore build after quarantining any existing cache")
 
 
 def _add_vm_subparsers(sub: argparse._SubParsersAction, common: argparse.ArgumentParser) -> None:

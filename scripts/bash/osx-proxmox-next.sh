@@ -13367,6 +13367,12 @@ if [ "${1:-}" == "gpu-setup" ]; then
   exit "$GPU_RC"
 fi
 
+# Legacy VM provisioning used a recovery image before authentication and
+# could write host-wide KVM settings. Keep maintenance subcommands above;
+# route new installs through the verified Python planner.
+msg_error "New VM installation requires the pinned Python installer. See security/INSTALL.md."
+exit 1
+
 if whiptail --backtitle "OSX Proxmox Next" --title "macOS VM" --yesno "This will create a new macOS VM on Proxmox.\n\nRequirements:\n  - Intel or AMD CPU with VT-x/AMD-V\n  - 64GB+ free disk space\n  - Internet access (downloads ~1GB)\n\nProceed?" 14 58; then
   :
 else
@@ -13631,12 +13637,6 @@ function start_script() {
     advanced_settings
   fi
 }
-
-# Legacy VM provisioning used a recovery image before authentication and
-# could write host-wide KVM settings. Keep maintenance subcommands above;
-# route new installs through the verified Python planner.
-msg_error "New VM installation requires the pinned Python installer. See security/INSTALL.md."
-exit 1
 
 check_root
 arch_check
