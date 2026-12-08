@@ -106,85 +106,18 @@ def test_run_dry_apply_empty_steps(monkeypatch) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_run_live_install_calls_apply_plan_with_execute_true(monkeypatch) -> None:
+def test_run_live_install_calls_audited_apply_without_snapshot(monkeypatch):
     captured = {}
 
-    monkeypatch.setattr(
-        "osx_proxmox_next.services.install_service.create_snapshot",
-        lambda vmid: _make_snapshot(vmid),
-    )
-
-    def fake_apply_plan(steps, execute=False, on_step=None):
-        captured["execute"] = execute
+    def run(steps, **kwargs):
+        captured.update(kwargs)
         return _make_apply_result()
 
-    monkeypatch.setattr(
-        "osx_proxmox_next.services.install_service.apply_plan",
-        fake_apply_plan,
-    )
-    run_live_install(901, [_make_step()])
-    assert captured["execute"] is True
-
-
-def test_run_live_install_returns_tuple(monkeypatch) -> None:
-    monkeypatch.setattr(
-        "osx_proxmox_next.services.install_service.create_snapshot",
-        lambda vmid: _make_snapshot(vmid),
-    )
-    monkeypatch.setattr(
-        "osx_proxmox_next.services.install_service.apply_plan",
-        lambda steps, execute=False, on_step=None: _make_apply_result(),
-    )
-    result = run_live_install(901, [_make_step()])
-    assert isinstance(result, tuple)
-    assert len(result) == 2
-
-
-def test_run_live_install_first_element_is_apply_result(monkeypatch) -> None:
-    monkeypatch.setattr(
-        "osx_proxmox_next.services.install_service.create_snapshot",
-        lambda vmid: _make_snapshot(vmid),
-    )
-    monkeypatch.setattr(
-        "osx_proxmox_next.services.install_service.apply_plan",
-        lambda steps, execute=False, on_step=None: _make_apply_result(ok=True),
-    )
-    apply_result, _ = run_live_install(901, [_make_step()])
-    assert isinstance(apply_result, ApplyResult)
-    assert apply_result.ok is True
-
-
-def test_run_live_install_second_element_is_snapshot(monkeypatch) -> None:
-    snapshot = _make_snapshot(901)
-    monkeypatch.setattr(
-        "osx_proxmox_next.services.install_service.create_snapshot",
-        lambda vmid: snapshot,
-    )
-    monkeypatch.setattr(
-        "osx_proxmox_next.services.install_service.apply_plan",
-        lambda steps, execute=False, on_step=None: _make_apply_result(),
-    )
-    _, returned_snapshot = run_live_install(901, [_make_step()])
-    assert returned_snapshot is snapshot
-
-
-def test_run_live_install_creates_snapshot_with_correct_vmid(monkeypatch) -> None:
-    captured = {}
-
-    def fake_create_snapshot(vmid):
-        captured["vmid"] = vmid
-        return _make_snapshot(vmid)
-
-    monkeypatch.setattr(
-        "osx_proxmox_next.services.install_service.create_snapshot",
-        fake_create_snapshot,
-    )
-    monkeypatch.setattr(
-        "osx_proxmox_next.services.install_service.apply_plan",
-        lambda steps, execute=False, on_step=None: _make_apply_result(),
-    )
-    run_live_install(555, [_make_step()])
-    assert captured["vmid"] == 555
+    monkeypatch.setattr("osx_proxmox_next.services.install_service.apply_plan", run)
+    result, snapshot = run_live_install(901, [_make_step()])
+    assert captured["execute"] and captured["install_audit"]
+    assert result.ok
+    assert snapshot is None
 
 
 # ---------------------------------------------------------------------------

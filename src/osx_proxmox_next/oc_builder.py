@@ -3,8 +3,7 @@
 Replaces the prebuilt opencore-osx-proxmox-vm.iso release asset: every
 component is downloaded from its upstream project at a pinned version,
 verified against a pinned SHA-256, and assembled into the same GPT+ESP
-image the rest of the pipeline already consumes. The prebuilt asset
-remains as a fallback when assembly is not possible.
+image the rest of the pipeline already consumes.
 
 Keep the pins and the assembly layout in sync with the bash installer
 (scripts/bash/osx-proxmox-next.sh); tests/test_oc_builder.py diffs both.
@@ -13,7 +12,10 @@ Keep the pins and the assembly layout in sync with the bash installer
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
+import os
+import stat
 import shutil
 import tarfile
 import tempfile
@@ -28,7 +30,6 @@ from .downloader import (
     DownloadProgress,
     ProgressCallback,
     _download_file,
-    download_opencore,
 )
 
 from . import igpu_engine
@@ -75,8 +76,7 @@ _ACID = "https://github.com/acidanthera"
 
 # OcBinaryData has no releases; pin a commit archive instead. GitHub only
 # promises checksum stability for release assets, so if this tarball is ever
-# regenerated differently the hash check fails loudly and assembly falls
-# back to the prebuilt ISO until the pin is bumped.
+# regenerated differently assembly fails until the new artifact is reviewed.
 _OCBD_COMMIT = "e74e533d8f89c1d5014cfb47c185502bf415741f"
 
 OC_COMPONENTS: dict[str, Component] = {
@@ -187,10 +187,13 @@ def _fetch_component(name: str, comp: Component, dest_dir: Path,
                      on_progress: ProgressCallback = None) -> Path:
     """Download (or reuse) a component archive and verify its pinned hash."""
     dest = dest_dir / comp.filename
-    if dest.exists() and _sha256(dest) == comp.sha256:
+    if dest.is_symlink() or (dest.exists() and not dest.is_file()):
+        raise ChecksumError(f"{name}: refusing symlink cache")
+    if dest.exists() and _sha256(dest) != comp.sha256:
+        raise ChecksumError(f"{name}: cached artifact integrity mismatch; quarantine before retry")
+    if dest.exists():
         log.debug("%s cache hit: %s", name, dest)
         return dest
-    dest.unlink(missing_ok=True)
     _download_file(comp.url, dest, on_progress, "opencore")
     actual = _sha256(dest)
     if actual != comp.sha256:
@@ -203,8 +206,19 @@ def _fetch_component(name: str, comp: Component, dest_dir: Path,
 
 
 def _check_member(name: str) -> None:
-    if name.startswith("/") or ".." in name.split("/"):
+    if name.startswith("/") or ".." in name.split("/") or "\\" in name or ":" in name or "\x00" in name:
         raise DownloadError(f"Refusing archive member with unsafe path: {name}")
+
+
+def _validate_zip(z: zipfile.ZipFile) -> None:
+    seen = set()
+    for info in z.infolist():
+        _check_member(info.orig_filename)
+        mode = info.external_attr >> 16
+        if (info.filename in seen or stat.S_IFMT(mode) not in (0, stat.S_IFREG, stat.S_IFDIR)
+                or info.file_size > 512 * 1024 * 1024):
+            raise DownloadError("Unsafe archive entry type, duplicate, or size")
+        seen.add(info.filename)
 
 
 def _extract_zip_subtree(zip_path: Path, prefix: str, dest: Path,
@@ -213,10 +227,11 @@ def _extract_zip_subtree(zip_path: Path, prefix: str, dest: Path,
     path components. Returns the number of files written."""
     count = 0
     with zipfile.ZipFile(zip_path) as z:
+        _validate_zip(z)
         for info in z.infolist():
             if not info.filename.startswith(prefix) or info.is_dir():
                 continue
-            _check_member(info.filename)
+            _check_member(info.orig_filename)
             rel = "/".join(info.filename.split("/")[strip:])
             out = dest / rel
             out.parent.mkdir(parents=True, exist_ok=True)
@@ -230,6 +245,7 @@ def _extract_zip_subtree(zip_path: Path, prefix: str, dest: Path,
 
 def _extract_zip_files(zip_path: Path, mapping: dict[str, str], dest: Path) -> None:
     with zipfile.ZipFile(zip_path) as z:
+        _validate_zip(z)
         names = set(z.namelist())
         for member, rel in mapping.items():
             if member not in names:
@@ -247,6 +263,9 @@ def _extract_ocbd_resources(tar_path: Path, dest: Path) -> None:
     count = 0
     with tarfile.open(tar_path, "r:gz") as tar:
         for member in tar:
+            _check_member(member.name)
+            if not (member.isfile() or member.isdir()):
+                raise DownloadError("Unsafe tar member type")
             if not member.isfile():
                 continue
             _check_member(member.name)
@@ -332,14 +351,10 @@ def _iso_build_script(tree: Path, iso_tmp: Path) -> str:
     qt = shquote(str(tree))
     qi = shquote(str(iso_tmp))
     return (
-        # Detach loops left behind by a previous run that was killed hard
-        # (SIGKILL skips the EXIT trap, so the device would leak forever).
-        f"for lo in $(losetup -j {qi} -O NAME --noheadings 2>/dev/null); do "
-        "umount -l $lo* 2>/dev/null; losetup -d $lo 2>/dev/null; done; "
         "ILOOP=''; IMNT=$(mktemp -d) && "
         "trap 'umount $IMNT 2>/dev/null; [ -n \"$ILOOP\" ] && losetup -d $ILOOP 2>/dev/null; "
         "rmdir $IMNT 2>/dev/null' EXIT; "
-        f"rm -f {qi} && truncate -s {_ISO_SIZE_MB}M {qi} && "
+        f"truncate -s {_ISO_SIZE_MB}M {qi} && "
         f"sgdisk -Z {qi} >/dev/null && "
         f"sgdisk -n 1:0:0 -t 1:EF00 -c 1:OPENCORE {qi} >/dev/null && "
         f"ILOOP=$(losetup -fP --show {qi}) && "
@@ -350,7 +365,7 @@ def _iso_build_script(tree: Path, iso_tmp: Path) -> str:
         "partprobe \"$ILOOP\" 2>/dev/null; done; true; }; }; "
         "[ -b \"${ILOOP}p1\" ] && "
         "mkfs.fat -F 32 -n OPENCORE ${ILOOP}p1 >/dev/null && "
-        "mount ${ILOOP}p1 $IMNT && "
+        'mount -o nodev,nosuid,noexec "${ILOOP}p1" "$IMNT" && '
         # FAT stores no owners: -a fails when the tree sits on root-squashed
         # NFS (files owned by nobody), which silently forced the stale prebuilt.
         f"cp -r {qt}/. $IMNT/ && "
@@ -373,8 +388,10 @@ def stamp_path(iso: Path) -> Path:
 def is_current(iso: Path) -> bool:
     """True when *iso* was assembled locally from the current pins."""
     try:
-        return stamp_path(iso).read_text() == pins_stamp()
-    except OSError:
+        receipt = json.loads(iso.with_name(iso.name + ".sha256.json").read_text())
+        return (not iso.is_symlink() and stamp_path(iso).read_text() == pins_stamp()
+                and receipt == {"sha256": _sha256(iso), "components": component_manifest()})
+    except (OSError, ValueError, KeyError, TypeError):
         return False
 
 
@@ -386,15 +403,26 @@ def build_opencore_iso(dest_dir: Path, on_progress: ProgressCallback = None) -> 
     # user-chosen iso_dir cannot pre-create or race the assembly tree. Kept
     # inside dest_dir so the final rename stays on one filesystem.
     work_dir = Path(tempfile.mkdtemp(prefix=".oc-build-", dir=dest_dir))
-    iso_tmp = dest_dir / (iso.name + ".part")
+    iso_tmp = work_dir / "opencore.part"
     try:
         tree = assemble_efi_tree(dest_dir, work_dir, on_progress)
         result = get_proxmox_adapter().run(["bash", "-c", _iso_build_script(tree, iso_tmp)])
         if not result.ok or not iso_tmp.exists():
             iso_tmp.unlink(missing_ok=True)
             raise DownloadError(f"OpenCore image build failed: {result.output}")
-        iso_tmp.rename(iso)
-        stamp_path(iso).write_text(pins_stamp())
+        pins = work_dir / "pins"
+        receipt = work_dir / "receipt"
+        pins.write_text(pins_stamp())
+        receipt.write_text(json.dumps({"sha256": _sha256(iso_tmp), "components": component_manifest()}, sort_keys=True))
+        published = []
+        try:
+            for src, dest in ((pins, stamp_path(iso)), (receipt, iso.with_name(iso.name + ".sha256.json")), (iso_tmp, iso)):
+                os.link(src, dest)
+                published.append(dest)
+        except OSError as exc:
+            for dest in published:
+                dest.unlink()
+            raise DownloadError("OpenCore cache already exists or cannot be written") from exc
         log.info("Assembled OpenCore ISO at %s", iso)
         return iso
     finally:
@@ -407,29 +435,18 @@ def ensure_opencore_iso(
     on_progress: ProgressCallback = None,
     force: bool = False,
 ) -> Path:
-    """Return a ready OpenCore ISO, assembling it locally when missing.
-
-    Falls back to the prebuilt release asset when assembly fails for an
-    operational reason (offline upstream, missing host tools, loop/mount
-    trouble), so an install never dies for a reason the old download path
-    would have survived. A checksum mismatch is NOT such a reason: it
-    propagates as ChecksumError and aborts the install."""
+    """Reuse a verified local image or build one from pinned components."""
     iso = dest_dir / _OPENCORE_UNIVERSAL
-    if iso.exists() and iso.stat().st_size and is_current(iso) and not force:
-        log.debug("OpenCore cache hit: %s", iso)
-        return iso
-    # No matching stamp: a prebuilt fallback or an image from older pins. Both
-    # carry outdated kexts (the prebuilt Lilu 1.6.8 turns itself off on
-    # Sequoia 15.8), so try a fresh assembly before reusing anything.
-    try:
-        return build_opencore_iso(dest_dir, on_progress)
-    except ChecksumError:
-        # Tamper signal: never downgrade to the unpinned prebuilt image.
-        raise
-    except (DownloadError, OSError) as exc:
-        log.warning("Local OpenCore assembly failed (%s); falling back to prebuilt ISO", exc)
-        stamp_path(iso).unlink(missing_ok=True)
-        return download_opencore(macos, dest_dir, on_progress, force=force)
+    if iso.exists() or iso.is_symlink():
+        if not force and is_current(iso):
+            return iso
+        raise ChecksumError("OpenCore cache exists; quarantine the image and receipts before rebuilding")
+    return build_opencore_iso(dest_dir, on_progress)
+
+
+def component_manifest() -> list[dict]:
+    return [{"name": name, "version": comp.version, "url": comp.url, "sha256": comp.sha256}
+            for name, comp in OC_COMPONENTS.items()]
 
 
 def ensure_amfipass(dest_dir: Path, on_progress: ProgressCallback = None) -> Path:

@@ -76,9 +76,8 @@ def test_recovery_stamp_stale_cleanup_before_python3() -> None:
     steps = build_plan(_cfg("sonoma"))
     stamp = next(s for s in steps if s.title == "Stamp recovery with Apple icon flavour")
     cmd = stamp.command
-    losetup_pos = cmd.index("losetup -j")
+    assert "losetup -j" not in cmd
     python3_pos = cmd.index("python3 -c")
-    assert losetup_pos < python3_pos, "stale loop cleanup must run before python3 HFS+ fix"
     # Ensure RLOOP=$(losetup...) is after python3 (conditional on python3 success)
     rloop_assign_pos = cmd.index("RLOOP=$(losetup")
     assert python3_pos < rloop_assign_pos, "RLOOP must be set after python3 succeeds"
@@ -86,7 +85,6 @@ def test_recovery_stamp_stale_cleanup_before_python3() -> None:
 
 def test_build_plan_tahoe_no_preview_warning() -> None:
     cfg = _cfg("tahoe")
-    cfg.installer_path = "/tmp/tahoe.iso"
     steps = build_plan(cfg)
     assert steps[0].title != "Preview warning"
 
@@ -145,93 +143,22 @@ def test_build_plan_uses_provided_smbios() -> None:
     assert f"product={base64.b64encode(b'MacPro7,1').decode()}" in smbios_step.command
 
 
-def test_build_plan_uses_importdisk_for_opencore(monkeypatch) -> None:
-    from pathlib import Path
-    import osx_proxmox_next.planner as planner
-
-    monkeypatch.setattr(planner, "resolve_opencore_path", lambda _macos, extra_dirs=None: Path("/mnt/pve/wd2tb/template/iso/opencore-tahoe.iso"))
-    monkeypatch.setattr(
-        planner,
-        "resolve_recovery_or_installer_path",
-        lambda _cfg, extra_dirs=None: Path("/mnt/pve/wd2tb/template/iso/macos-tahoe-full.iso"),
-    )
-    cfg = _cfg("tahoe")
-    cfg.installer_path = ""
-    steps = build_plan(cfg)
-    oc = next(step for step in steps if step.title == "Import and attach OpenCore disk")
-    assert "qm importdisk" in oc.command
-    assert "opencore-tahoe-vm901.img" in oc.command
-    assert "media=disk" in oc.command
-    assert "pvesm path" in oc.command
-    assert "dd if=" in oc.command
-    # RBD paths skip the GPT fix (qemu-img dd would fail "File exists" on
-    # an already-imported RBD volume); only non-RBD paths run dd.
-    assert "qemu-img dd" not in oc.command
-    assert '[[ "$DEV" != rbd:* ]]' in oc.command
+def test_opencore_import_keeps_legacy_proxmox_and_ceph_compatibility():
+    step = next(s for s in build_plan(_cfg("sonoma")) if s.title == "Import and attach OpenCore disk")
+    assert "qm disk import" in step.command and "qm importdisk" in step.command
+    assert '[[ "$DEV" != rbd:* ]]' in step.command
 
 
-def test_build_plan_uses_importdisk_for_recovery(monkeypatch) -> None:
-    from pathlib import Path
-    import osx_proxmox_next.planner as planner
-
-    monkeypatch.setattr(
-        planner,
-        "resolve_recovery_or_installer_path",
-        lambda _cfg, extra_dirs=None: Path("/var/lib/vz/template/iso/sonoma-recovery.img"),
-    )
-    cfg = _cfg("sonoma")
-    steps = build_plan(cfg)
-    recovery = next(step for step in steps if step.title == "Import and attach macOS recovery")
-    assert "qm importdisk" in recovery.command
-    assert "sonoma-recovery.img" in recovery.command
-    assert "media=disk" in recovery.command
-
-
-def test_build_plan_forwards_iso_dir_to_resolvers(monkeypatch, tmp_path) -> None:
-    """A custom iso_dir (e.g. a non-default storage pool) must reach the asset
-    resolvers, or plan generation falls back to the default template dir and
-    never finds a recovery image downloaded to a custom pool."""
-    import osx_proxmox_next.planner as planner
-
-    captured = {}
-
-    def fake_opencore(_macos, extra_dirs=None):
-        captured["opencore"] = extra_dirs
-        return tmp_path / "opencore-sonoma.iso"
-
-    def fake_recovery(_cfg, extra_dirs=None):
-        captured["recovery"] = extra_dirs
-        return tmp_path / "sonoma-recovery.img"
-
-    monkeypatch.setattr(planner, "resolve_opencore_path", fake_opencore)
-    monkeypatch.setattr(planner, "resolve_recovery_or_installer_path", fake_recovery)
-
+def test_recovery_import_uses_per_vm_copy(tmp_path):
     cfg = _cfg("sonoma")
     cfg.iso_dir = str(tmp_path)
-    build_plan(cfg)
-
-    assert captured["opencore"] == [tmp_path]
-    assert captured["recovery"] == [tmp_path]
-
-
-def test_build_plan_no_iso_dir_passes_empty_extra_dirs(monkeypatch, tmp_path) -> None:
-    """No iso_dir configured means no extra search roots, matching required_assets."""
-    import osx_proxmox_next.planner as planner
-
-    captured = {}
-    monkeypatch.setattr(
-        planner, "resolve_opencore_path",
-        lambda _macos, extra_dirs=None: captured.setdefault("opencore", extra_dirs) or tmp_path / "opencore-sonoma.iso",
-    )
-    monkeypatch.setattr(
-        planner, "resolve_recovery_or_installer_path",
-        lambda _cfg, extra_dirs=None: captured.setdefault("recovery", extra_dirs) or tmp_path / "sonoma-recovery.img",
-    )
-
-    build_plan(_cfg("sonoma"))
-
-    assert captured["opencore"] == []
-    assert captured["recovery"] == []
+    steps = build_plan(cfg)
+    recovery = next(s for s in steps if s.title == "Import and attach macOS recovery")
+    stage = next(s for s in steps if s.title == "Stage authenticated recovery copy")
+    assert stage.argv[-2:] == [str(tmp_path / "sonoma-recovery.img"), str(tmp_path / "sonoma-recovery-vm901.img")]
+    assert "qm importdisk" in recovery.command
+    assert str(tmp_path / "sonoma-recovery-vm901.img") in recovery.command
+    assert "media=disk" in recovery.command
 
 
 def test_smbios_model_fallback():
@@ -264,31 +191,18 @@ def test_build_plan_includes_build_oc_step() -> None:
     assert build_idx < oc_idx < recovery_idx
 
 
-def test_build_plan_recovery_uses_importdisk(monkeypatch) -> None:
-    """Recovery images (.img and .iso) are always imported as disk."""
-    from pathlib import Path
-    import osx_proxmox_next.planner as planner
-
-    for suffix in (".iso", ".img"):
-        monkeypatch.setattr(
-            planner,
-            "resolve_recovery_or_installer_path",
-            lambda _cfg, s=suffix, extra_dirs=None: Path(f"/var/lib/vz/template/iso/sonoma-recovery{s}"),
-        )
-        cfg = _cfg("sonoma")
-        steps = build_plan(cfg)
-        titles = [s.title for s in steps]
-        assert "Import and attach macOS recovery" in titles
-        recovery = next(s for s in steps if s.title == "Import and attach macOS recovery")
-        assert "qm importdisk" in recovery.command
-        assert "media=disk" in recovery.command
+def test_unverified_local_installer_cannot_be_attached():
+    import pytest
+    config = _cfg("sonoma")
+    config.installer_path = "/tmp/unverified.img"
+    with pytest.raises(ValueError, match="lack authentication evidence"):
+        build_plan(config)
 
 
 def test_smbios_values_are_base64_encoded():
     """Smbios1 values must be Base64-encoded for Proxmox with base64=1 flag."""
     import base64
     cfg = _cfg("tahoe")
-    cfg.installer_path = "/tmp/tahoe.iso"
     cfg.smbios_serial = "TESTSERIAL12"
     cfg.smbios_uuid = "12345678-1234-1234-1234-123456789ABC"
     cfg.smbios_model = "MacPro7,1"
@@ -754,15 +668,15 @@ def test_build_plan_oc_validates_losetup(monkeypatch) -> None:
     assert "mountpoint -q" in cmd
 
 
-def test_build_plan_oc_cleans_stale_dest_loops(monkeypatch) -> None:
-    """OC build must clean stale loops for both source ISO and destination disk."""
+def test_build_plan_oc_cleanup_is_limited_to_owned_loops(monkeypatch) -> None:
+    """Cleanup handles only devices allocated by this run."""
     import osx_proxmox_next.planner as planner
     monkeypatch.setattr(planner, "detect_cpu_info", lambda: _cpu(vendor="Intel", needs_emulated=False))
     steps = build_plan(_cfg("sequoia"))
     build = next(step for step in steps if step.title == "Build OpenCore boot disk")
     cmd = build.command
-    # Must have at least 2 losetup -j calls (source + dest stale cleanup)
-    assert cmd.count("losetup -j") >= 2
+    assert "losetup -j" not in cmd
+    assert "trap" in cmd
 
 
 def test_build_plan_recovery_validates_losetup(monkeypatch) -> None:
@@ -774,7 +688,7 @@ def test_build_plan_recovery_validates_losetup(monkeypatch) -> None:
     cmd = stamp.command
     assert '[ -b "$RLOOP" ]' in cmd
     assert "mountpoint -q" in cmd
-    assert "losetup -j" in cmd
+    assert "losetup -j" not in cmd
 
 
 def test_build_plan_oc_error_messages_actionable(monkeypatch) -> None:
@@ -854,7 +768,7 @@ def test_build_plan_paths_quoted(monkeypatch) -> None:
     cmd = build.command
     # Paths should be shell-quoted (shlex.quote uses single quotes for safe paths)
     assert "losetup -fP --show " in cmd
-    assert "dd if=/dev/zero of=" in cmd
+    assert "set -C" in cmd
     assert "sgdisk -Z " in cmd
     # Import step should shell-quote disk paths
     oc_import = next(s for s in steps if s.title == "Import and attach OpenCore disk")
@@ -929,7 +843,7 @@ def test_loop_cleanup_script_contains_trap() -> None:
 def test_mount_source_oc_script() -> None:
     from pathlib import Path
     script = _mount_source_oc_script(Path("/tmp/oc.iso"))
-    assert "losetup -fP --show" in script
+    assert "losetup --read-only -fP --show" in script
     assert "blkid" in script
     assert "vfat" in script
     assert "$OC_SRC" in script

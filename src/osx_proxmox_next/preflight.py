@@ -144,24 +144,9 @@ def _check_ignore_msrs(
             details=f"ignore_msrs=Y on the running kvm module ({persistence})",
         )
 
-    if persisted:
-        fix = (IGNORE_MSRS_LIVE_FIX,)
-        details = (
-            "ignore_msrs=Y is in /etc/modprobe.d/kvm.conf but the running kvm module has not "
-            "picked it up (sysfs still reports N), so macOS will hang at the Apple logo. "
-            "Fix, no reboot needed: echo Y > /sys/module/kvm/parameters/ignore_msrs"
-        )
-    else:
-        fix = (IGNORE_MSRS_LIVE_FIX, IGNORE_MSRS_PERSIST_FIX, INITRAMFS_FIX)
-        details = (
-            "Missing ignore_msrs=Y - macOS will kernel panic on unsupported MSR access. "
-            "Fix now, no reboot needed: echo Y > /sys/module/kvm/parameters/ignore_msrs - "
-            "then persist it: echo 'options kvm ignore_msrs=Y' >> /etc/modprobe.d/kvm.conf "
-            "&& update-initramfs -k all -u"
-        )
-    if not sysfs_path.exists():
-        fix = ()  # no kvm module loaded: nothing to write to, /dev/kvm reports the real problem
-    return PreflightCheck(name="KVM ignore_msrs", ok=False, details=details, fix=fix)
+    details = (f"Current ignore_msrs={live or 'unavailable'} (persistent kvm.conf setting: {persisted}). "
+               "Upstream expects Y for macOS. This is a host-wide setting. Review it separately with an administrator.")
+    return PreflightCheck(name="KVM ignore_msrs", ok=False, details=details)
 
 
 def _check_iommu(cmdline_path: Path | None = None) -> PreflightCheck:

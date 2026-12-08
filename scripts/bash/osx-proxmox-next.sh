@@ -92,7 +92,6 @@ declare -A SMBIOS_MODELS=(
 )
 
 # ── OpenCore ISO fallback URL (used only when local assembly fails) ──
-OC_URL="https://github.com/lucid-fabrics/osx-proxmox-next/releases/download/assets/opencore-osx-proxmox-vm.iso"
 
 # ── OpenCore component pins (keep in sync with src/osx_proxmox_next/oc_builder.py) ──
 # The boot image is assembled locally from these upstream releases, each
@@ -13633,6 +13632,12 @@ function start_script() {
   fi
 }
 
+# Legacy VM provisioning used a recovery image before authentication and
+# could write host-wide KVM settings. Keep maintenance subcommands above;
+# route new installs through the verified Python planner.
+msg_error "New VM installation requires the pinned Python installer. See security/INSTALL.md."
+exit 1
+
 check_root
 arch_check
 pve_check
@@ -13705,14 +13710,8 @@ else
     oc_pins_stamp > "$OC_ISO.pins"
     msg_ok "Assembled OpenCore boot image"
   else
-    echo -e "  ${YW}WARN: local assembly failed, falling back to prebuilt ISO${CL}"
-    msg_info "Downloading OpenCore ISO"
-    if ! curl -fSL --retry 3 -o "$OC_ISO.part" "$OC_URL" || ! mv "$OC_ISO.part" "$OC_ISO"; then
-      msg_error "Failed to download OpenCore ISO from $OC_URL"
-      rm -f "$OC_ISO" "$OC_ISO.part"
-      exit 1
-    fi
-    msg_ok "Downloaded OpenCore ISO"
+    msg_error "Local OpenCore assembly failed; no unverified fallback is allowed"
+    exit 1
   fi
 fi
 

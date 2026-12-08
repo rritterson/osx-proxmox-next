@@ -11,9 +11,9 @@ from ..downloader import (
     DownloadError,
     DownloadProgress,
     download_recovery,
-    ensure_restrictevents,
 )
 from ..oc_builder import ensure_opencore_iso
+from ..install_guard import trusted_directory
 
 log = logging.getLogger(__name__)
 
@@ -36,10 +36,10 @@ def run_download_worker(
     dest_dir = Path(config.iso_dir or DEFAULT_ISO_DIR)
     errors: list[str] = []
 
-    # Always cache the RestrictEvents kext zip alongside the ISO so the
-    # OpenCore disk build can inject it (silences the MacPro7,1 memory
-    # warning). Best-effort: the build script falls back to curl if absent.
-    ensure_restrictevents(dest_dir)
+    try:
+        trusted_directory(dest_dir)
+    except (OSError, ValueError) as exc:
+        return [f"Create an absolute, private asset directory first: {exc}"]
 
     def _progress_cb(p: DownloadProgress) -> None:
         if p.total > 0:

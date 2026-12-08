@@ -6,7 +6,6 @@ from pathlib import Path
 from shlex import quote as shquote
 
 from .domain import SUPPORTED_MACOS, VmConfig
-from .downloader import RESTRICTEVENTS_URL, RESTRICTEVENTS_ZIP
 from .smbios_planner import _sanitize_smbios
 
 log = logging.getLogger(__name__)
@@ -256,35 +255,6 @@ def _plist_patch_script(
     )
 
 
-def _inject_restrictevents_script(opencore_path: Path) -> str:
-    """Return bash snippet that adds RestrictEvents.kext to the EFI being built.
-
-    The kext zip is normally pre-downloaded next to the OpenCore ISO. If it is
-    missing (cached ISO, download phase skipped), curl it directly; if that
-    also fails the build continues, since the fix is purely cosmetic.
-    """
-    zip_path = opencore_path.parent / RESTRICTEVENTS_ZIP
-    # The whole fragment is one brace group: the inner ';' separators must not
-    # escape the surrounding '&&' chain, or an earlier failure leaves RE_ZIP
-    # unset and this still runs ("curl: option -o: blank argument").
-    return (
-        "{ "
-        f"export RE_ZIP={shquote(str(zip_path))}; "
-        f"[ -f \"$RE_ZIP\" ] || curl -fsSL -o \"$RE_ZIP\" {shquote(RESTRICTEVENTS_URL)} "
-        "|| echo 'WARN: RestrictEvents download failed'; "
-        "if [ -f \"$RE_ZIP\" ]; then "
-        "python3 -c '"
-        "import os, zipfile; "
-        "z=zipfile.ZipFile(os.environ[\"RE_ZIP\"]); "
-        "names=[n for n in z.namelist() if n.startswith(\"RestrictEvents.kext/\")]; "
-        "z.extractall(os.environ[\"OC_DEST\"]+\"/EFI/OC/Kexts\", members=names); "
-        "import sys; sys.stderr.write(\"RestrictEvents.kext injected\\n\")' "
-        "|| echo 'WARN: RestrictEvents.kext extraction failed, memory warning fix skipped'; "
-        "else echo 'WARN: RestrictEvents.kext unavailable, memory warning fix skipped'; fi; "
-        "} && "
-    )
-
-
 def _loop_cleanup_script(opencore_path: Path, dest: Path) -> str:
     """Return bash snippet for loop device trap and stale cleanup."""
     return (
@@ -293,19 +263,15 @@ def _loop_cleanup_script(opencore_path: Path, dest: Path) -> str:
         "trap 'umount $OC_SRC 2>/dev/null; umount $OC_DEST 2>/dev/null; "
         "[ -n \"$SRC_LOOP\" ] && losetup -d $SRC_LOOP 2>/dev/null; "
         "[ -n \"$DEST_LOOP\" ] && losetup -d $DEST_LOOP 2>/dev/null; "
-        "rm -rf $OC_SRC $OC_DEST' EXIT; "
-        "umount $OC_SRC 2>/dev/null; umount $OC_DEST 2>/dev/null; "
-        f'for lo in $(losetup -j {shquote(str(opencore_path))} -O NAME --noheadings 2>/dev/null); do '
-        'umount -l $lo* 2>/dev/null; losetup -d $lo 2>/dev/null; done; '
-        f'for lo in $(losetup -j {shquote(str(dest))} -O NAME --noheadings 2>/dev/null); do '
-        'umount -l $lo* 2>/dev/null; losetup -d $lo 2>/dev/null; done; '
+        "rmdir $OC_SRC $OC_DEST' EXIT; "
+
     )
 
 
 def _mount_source_oc_script(opencore_path: Path) -> str:
     """Return bash snippet to loop-mount the source OpenCore ISO."""
     return (
-        f'SRC_LOOP=$(losetup -fP --show {shquote(str(opencore_path))}) && '
+        f'SRC_LOOP=$(losetup --read-only -fP --show {shquote(str(opencore_path))}) && '
         "{ [ -b \"$SRC_LOOP\" ] || { echo 'ERROR: losetup failed for OpenCore "
         "source ISO. Hints: modprobe loop; losetup -a; ls /dev/loop*'; false; }; } && "
         f"{_partprobe_retry_snippet('SRC_LOOP')} && "
@@ -315,8 +281,9 @@ def _mount_source_oc_script(opencore_path: Path) -> str:
         'for SRC_CANDIDATE in "$SRC_LOOP" "${SRC_LOOP}"p*; do '
         'if [ "$(blkid -s TYPE -o value "$SRC_CANDIDATE" 2>/dev/null || true)" = vfat ]; then '
         'SRC_PART="$SRC_CANDIDATE"; break; fi; done; '
-        'if [ -n "$SRC_PART" ]; then mount "$SRC_PART" "$OC_SRC"; '
-        'else echo \'WARN: No vfat partition found on source ISO via blkid, trying raw mount\'; mount "$SRC_LOOP" "$OC_SRC"; fi && '
+        'if [ -n "$SRC_PART" ]; then mount -o ro,nodev,nosuid,noexec "$SRC_PART" "$OC_SRC"; '
+        'else echo \'WARN: No vfat partition found on source ISO via blkid, trying raw mount\'; '
+        'mount -o ro,nodev,nosuid,noexec "$SRC_LOOP" "$OC_SRC"; fi && '
         "{ mountpoint -q $OC_SRC || { echo \"ERROR: $OC_SRC is not mounted. "
         "Hints: file $SRC_LOOP; blkid $SRC_LOOP; dmesg | tail -5\"; false; }; } && "
     )
@@ -326,7 +293,7 @@ def _format_dest_oc_script(dest: Path) -> str:
     """Return bash snippet to create, format, and mount the destination OpenCore disk."""
     qp = shquote(str(dest))
     return (
-        f'dd if=/dev/zero of={qp} bs=1M count={_OC_DISK_SIZE_MB} && '
+        f'(set -C; : > {qp}) && truncate -s {_OC_DISK_SIZE_MB}M {qp} && '
         f'sgdisk -Z {qp} && '
         f'sgdisk -n 1:0:0 -t 1:EF00 -c 1:OPENCORE {qp} && '
         f'DEST_LOOP=$(losetup -fP --show {qp}) && '
@@ -347,7 +314,7 @@ def _build_oc_disk_script(
     is_amd: bool = False, cores: int = 4, verbose_boot: bool = False,
     apple_services: bool = False, smbios_serial: str = "",
     smbios_uuid: str = "", smbios_mlb: str = "", smbios_rom: str = "",
-    smbios_model: str = "",
+    smbios_model: str = "", headless: bool = False,
 ) -> str:
     """Build a bash script that creates a GPT+ESP OpenCore disk with patched config."""
     plist_script = _plist_patch_script(
@@ -356,6 +323,16 @@ def _build_oc_disk_script(
         smbios_uuid=smbios_uuid, smbios_mlb=smbios_mlb,
         smbios_rom=smbios_rom, smbios_model=smbios_model,
     )
+
+    if headless:
+        # The recovery supplied to this profile is signed. Keep the upstream SIP
+        # and SecureBootModel settings pending boot and update validation.
+        plist_script = plist_script.replace('["DmgLoading"]="Any"', '["DmgLoading"]="Signed"')
+        plist_script = plist_script.replace('f=open(oc_dest+"/EFI/OC/config.plist","wb");', (
+            '[k.update(Enabled=False) for k in ka if k.get("BundlePath") == "AppleALC.kext"]; '
+            '[t.update(Enabled=False) for t in p["Misc"]["Tools"]]; '
+            'f=open(oc_dest+"/EFI/OC/config.plist","wb"); '
+        ))
 
     return (
         # Fail early with a clear message instead of a losetup cascade
@@ -369,8 +346,6 @@ def _build_oc_disk_script(
         # Validate EFI structure was copied
         "{ [ -d $OC_DEST/EFI/OC ] || { echo 'ERROR: OpenCore ISO does not "
         "contain expected EFI/OC directory. ISO may be corrupt.'; false; }; } && "
-        # Add RestrictEvents.kext (silences MacPro7,1 memory warning)
-        + _inject_restrictevents_script(opencore_path)
         # Patch config.plist
         + plist_script + " && "
         # Fix plistlib self-closing tags that OpenCore's OcXmlLib rejects

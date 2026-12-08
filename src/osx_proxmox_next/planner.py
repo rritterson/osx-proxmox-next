@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from shlex import quote as shquote
 
-from .assets import resolve_opencore_path, resolve_recovery_or_installer_path
+from .defaults import DEFAULT_ISO_DIR
 from .defaults import CpuInfo, detect_cpu_info
 from .domain import SUPPORTED_MACOS, VmConfig, PlanStep, EditChanges, validate_config
 from .infrastructure import VmInfo, fetch_vm_info  # noqa: F401 (re-exported, callers import them from here)
@@ -89,10 +90,11 @@ def build_plan(config: VmConfig) -> list[PlanStep]:
     meta = SUPPORTED_MACOS[config.macos]
     vmid = str(config.vmid)
 
-    extra_dirs = [Path(config.iso_dir)] if config.iso_dir else []
-    recovery_raw = resolve_recovery_or_installer_path(config, extra_dirs=extra_dirs)
-    opencore_path = resolve_opencore_path(config.macos, extra_dirs=extra_dirs)
-    oc_disk = opencore_path.parent / f"opencore-{config.macos}-vm{vmid}.img"
+    cache = Path(config.iso_dir or DEFAULT_ISO_DIR)
+    opencore_path = cache / "opencore-osx-proxmox-vm.iso"
+    recovery_source = cache / f"{config.macos}-recovery.img"
+    oc_disk = cache / f"opencore-{config.macos}-vm{vmid}.img"
+    recovery_raw = cache / f"{config.macos}-recovery-vm{vmid}.img"
 
     macos_label = meta["label"]
     cpu = detect_cpu_info()
@@ -112,9 +114,20 @@ def build_plan(config: VmConfig) -> list[PlanStep]:
         opencore_path=opencore_path,
         oc_disk=oc_disk,
     )
+    guard = [sys.executable, "-I", "-m", "osx_proxmox_next.install_guard",
+             str(cache), config.macos, vmid, config.storage, config.bridge]
+    if config.profile == "headless-ci":
+        guard.append("--headless")
     steps = [
+        PlanStep("Verify target and authenticated media", guard),
+        PlanStep("Refuse existing per-VM disk artifacts", ["bash", "-c",
+                 'for p; do [[ ! -e "$p" && ! -L "$p" ]] || exit 1; done',
+                 "disk-path-guard", str(oc_disk), str(recovery_raw)]),
         *_network_steps(config, vmid, cpu_flag),
+        PlanStep("Stage authenticated recovery copy", ["cp", "--no-clobber", "--reflink=auto", "--",
+                 str(recovery_source), str(recovery_raw)]),
         *_disk_steps(ctx, macos_label),
+        PlanStep("Remove imported staging copies", ["rm", "--", str(oc_disk), str(recovery_raw)]),
         *_boot_steps(config, vmid),
     ]
 
@@ -137,7 +150,8 @@ def _net0_value(config: VmConfig, macaddr: str = "") -> str:
     """Build the qm net0 value, honoring the optional VLAN tag."""
     mac = f",macaddr={macaddr}" if macaddr else ""
     tag = f",tag={config.vlan}" if config.vlan else ""
-    return f"{config.net_model},bridge={config.bridge}{mac}{tag},firewall=0"
+    firewall = int(config.profile == "headless-ci")
+    return f"{config.net_model},bridge={config.bridge}{mac}{tag},firewall={firewall}"
 
 
 def _network_steps(config: VmConfig, vmid: str, cpu_flag: str) -> list[PlanStep]:
@@ -159,7 +173,8 @@ def _network_steps(config: VmConfig, vmid: str, cpu_flag: str) -> list[PlanStep]
                 "--memory", str(config.memory_mb),
                 "--cpu", "host",
                 "--balloon", "0",
-                "--agent", "enabled=1",
+                "--agent", f"enabled={int(config.profile != 'headless-ci')}",
+                "--onboot", "0",
                 "--net0", _net0_value(config),
             ],
         ),
@@ -209,6 +224,7 @@ def _opencore_steps(ctx: _DiskBuildContext) -> list[PlanStep]:
                     smbios_mlb=ctx.config.smbios_mlb,
                     smbios_rom=ctx.config.smbios_rom,
                     smbios_model=ctx.config.smbios_model,
+                    headless=ctx.config.profile == "headless-ci",
                 ),
             ],
         ),
@@ -216,7 +232,8 @@ def _opencore_steps(ctx: _DiskBuildContext) -> list[PlanStep]:
             title="Import and attach OpenCore disk",
             argv=[
                 "bash", "-c",
-                "if qm disk import --help >/dev/null 2>&1; then IMPORT_CMD='qm disk import'; else IMPORT_CMD='qm importdisk'; fi && "
+                "set -o pipefail; if qm disk import --help >/dev/null 2>&1; then "
+                "IMPORT_CMD='qm disk import'; else IMPORT_CMD='qm importdisk'; fi && "
                 f'REF=$($IMPORT_CMD {shquote(ctx.vmid)} {shquote(str(ctx.oc_disk))} {shquote(ctx.config.storage)} 2>&1 | '
                 "grep 'successfully imported' | grep -oP \"'\\K[^']+\") && "
                 f'qm set {shquote(ctx.vmid)} --ide0 "$REF",media=disk && '
@@ -249,10 +266,7 @@ def _recovery_steps(
                 "bash", "-c",
                 # Trap to clean up loop device and temp dir on failure
                 "RLOOP=''; OC_REC=$(mktemp -d) && "
-                "trap '[ -n \"$RLOOP\" ] && { umount $OC_REC 2>/dev/null; losetup -d $RLOOP 2>/dev/null; }; rm -rf $OC_REC' EXIT; "
-                # Cleanup stale loops from previous failed runs (always runs, before python3)
-                f'for lo in $(losetup -j {shquote(str(recovery_raw))} -O NAME --noheadings 2>/dev/null); do '
-                'umount -l $lo* 2>/dev/null; losetup -d $lo 2>/dev/null; done; '
+                "trap '[ -n \"$RLOOP\" ] && { umount $OC_REC 2>/dev/null; losetup -d $RLOOP 2>/dev/null; }; rmdir $OC_REC' EXIT; "
                 # Fail early with a clear message instead of a losetup cascade
                 f'{{ [ -f {shquote(str(recovery_raw))} ] || {{ echo "ERROR: Recovery image not found: '
                 f'{shquote(str(recovery_raw))}. Hint: osx-next-cli download --macos {config.macos}"; false; }}; }} && '
@@ -289,7 +303,7 @@ def _recovery_steps(
                 f"{_partprobe_retry_snippet('RLOOP')} && "
                 "{ [ -b \"${RLOOP}p1\" ] || { echo \"ERROR: ${RLOOP}p1 not found after partprobe. "
                 "Hint: Try running the script again (slow storage)\"; false; }; } && "
-                "mount -t hfsplus -o rw ${RLOOP}p1 $OC_REC && "
+                "mount -t hfsplus -o rw,nodev,nosuid,noexec \"${RLOOP}p1\" \"$OC_REC\" && "
                 "{ mountpoint -q $OC_REC || { echo \"ERROR: $OC_REC is not mounted. "
                 "Hints: file ${RLOOP}p1; blkid ${RLOOP}p1; dmesg | tail -5\"; false; }; } && "
                 # Set custom name via .contentDetails in blessed directory.
@@ -316,7 +330,8 @@ def _recovery_steps(
             title="Import and attach macOS recovery",
             argv=[
                 "bash", "-c",
-                "if qm disk import --help >/dev/null 2>&1; then IMPORT_CMD='qm disk import'; else IMPORT_CMD='qm importdisk'; fi && "
+                "set -o pipefail; if qm disk import --help >/dev/null 2>&1; then "
+                "IMPORT_CMD='qm disk import'; else IMPORT_CMD='qm importdisk'; fi && "
                 f'REF=$($IMPORT_CMD {shquote(vmid)} {shquote(str(recovery_raw))} {shquote(config.storage)} 2>&1 | '
                 "grep 'successfully imported' | grep -oP \"'\\K[^']+\") && "
                 f'qm set {shquote(vmid)} --ide2 "$REF",media=disk',

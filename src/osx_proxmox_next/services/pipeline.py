@@ -109,7 +109,6 @@ class BuildPipeline:
         self.download_text = ""
         self.driver_log = ""
         self.driver = DriverState()
-        self._created_by_us = False
         self._driver_started = 0.0
 
     # ── state helpers ────────────────────────────────────────────────
@@ -273,22 +272,20 @@ class BuildPipeline:
     def _create(self) -> bool:
         assert self.config is not None
         vmid = self.config.vmid
-        if self.deps.vm_exists(vmid):
-            if self._created_by_us:
-                self._say(f"Removing the half-built VM {vmid} before trying again")
-                self.deps.destroy(vmid, purge=True)
-            else:
-                self._begin("create")
-                self._fail("create", f"VM {vmid} already exists. Nothing was changed.")
-                return False
         self._begin("create")
-        self._created_by_us = True
+        if self.deps.vm_exists(vmid):
+            self._fail("create", f"VM {vmid} already exists. Review its identity before manual recovery.")
+            return False
         self._say(f"Creating VM {vmid}")
 
         def on_step(idx: int, total_steps: int, step: PlanStep, result: StepResult | None) -> None:
             self._say(self._step_line(idx, total_steps, step.title, result))
 
-        result, snapshot = self.deps.live(vmid, self.plan_steps, on_step=on_step)
+        try:
+            result, snapshot = self.deps.live(vmid, self.plan_steps, on_step=on_step)
+        except (OSError, ValueError) as exc:
+            self._fail("create", str(exc))
+            return False
         self.live_log = result.log_path
         if not result.ok:
             self.rollback = self._hints(snapshot)

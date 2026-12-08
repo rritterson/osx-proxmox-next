@@ -8,23 +8,11 @@ from osx_proxmox_next.cli import run_cli
 from osx_proxmox_next.planner import POST_INSTALL_BOOT_ORDER
 
 
+
+
 @pytest.fixture(autouse=True)
-def _stub_restrictevents(monkeypatch, tmp_path):
-    """Keep the best-effort RestrictEvents fetch off the network in tests."""
-    ensured: list[Path] = []
-    downloaded: list[bool] = []
-
-    monkeypatch.setattr(
-        cli_common, "ensure_restrictevents",
-        lambda dest_dir: ensured.append(dest_dir) or None,
-    )
-
-    def fake_download(dest_dir, on_progress=None, force=False):
-        downloaded.append(force)
-        return tmp_path / "RestrictEvents-1.1.6-RELEASE.zip"
-
-    monkeypatch.setattr(cli_module, "download_restrictevents", fake_download)
-    return {"ensured": ensured, "downloaded": downloaded}
+def _mock_host_cache_permissions(monkeypatch):
+    monkeypatch.setattr(cli_module, "trusted_directory", lambda _: None)
 
 
 def test_cli_parser_has_expected_commands() -> None:
@@ -171,20 +159,6 @@ def test_cli_bundle(monkeypatch, tmp_path):
     assert rc == 0
 
 
-def test_cli_preflight_reruns_after_install(monkeypatch):
-    from osx_proxmox_next.preflight import PreflightCheck
-    calls = []
-
-    def fake_run_preflight():
-        calls.append(1)
-        return [PreflightCheck("dmg2img", len(calls) > 1, "/usr/bin/dmg2img")]
-
-    monkeypatch.setattr(cli_module, "run_preflight", fake_run_preflight)
-    monkeypatch.setattr(cli_module, "has_missing_build_deps", lambda checks: len(calls) == 1)
-    monkeypatch.setattr(cli_module, "install_missing_packages", lambda on_output=None: (True, ["dmg2img"]))
-    rc = run_cli(["preflight"])
-    assert rc == 0
-    assert len(calls) == 2
 
 
 def test_cli_guide():
@@ -244,28 +218,6 @@ def test_cli_apply_validation_fail():
     assert rc == 2
 
 
-def test_cli_apply_missing_assets(monkeypatch):
-    from osx_proxmox_next.assets import AssetCheck
-    monkeypatch.setattr(
-        cli_common, "required_assets",
-        lambda cfg: [AssetCheck("OC", Path("/tmp/oc.iso"), False, "missing")],
-    )
-    monkeypatch.setattr(
-        cli_common, "suggested_fetch_commands",
-        lambda cfg: ["# fetch oc"],
-    )
-    rc = run_cli([
-        "apply",
-        "--vmid", "900",
-        "--name", "macos-sequoia",
-        "--macos", "sequoia",
-        "--cores", "8",
-        "--memory", "16384",
-        "--disk", "128",
-        "--bridge", "vmbr0",
-        "--storage", "local-lvm",
-    ])
-    assert rc == 3
 
 
 def test_cli_apply_success(monkeypatch, tmp_path):
@@ -283,7 +235,7 @@ def test_cli_apply_success(monkeypatch, tmp_path):
     )
     monkeypatch.setattr(
         cli_module, "apply_plan",
-        lambda steps, execute=False: ApplyResult(ok=True, results=[], log_path=tmp_path / "log.txt"),
+        lambda steps, execute=False, **kwargs: ApplyResult(ok=True, results=[], log_path=tmp_path / "log.txt"),
     )
     rc = run_cli([
         "apply",
@@ -314,10 +266,10 @@ def test_cli_apply_failure(monkeypatch, tmp_path, capsys):
     )
     monkeypatch.setattr(
         cli_module, "apply_plan",
-        lambda steps, execute=False: ApplyResult(ok=False, results=[], log_path=tmp_path / "log.txt"),
+        lambda steps, execute=False, **kwargs: ApplyResult(ok=False, results=[], log_path=tmp_path / "log.txt"),
     )
     rc = run_cli([
-        "apply",
+        "apply", "--execute",
         "--vmid", "900",
         "--name", "macos-sequoia",
         "--macos", "sequoia",
@@ -468,68 +420,12 @@ def test_download_force_passes_through(monkeypatch, tmp_path):
     assert captured["force"] is True
 
 
-def test_auto_download_missing_cached_assets_still_ensures_restrictevents(
-    monkeypatch, tmp_path, _stub_restrictevents
-):
-    """A fully cached asset set must still pull the RestrictEvents kext zip."""
-    from osx_proxmox_next.cli import _auto_download_missing
-    from osx_proxmox_next.assets import AssetCheck
-
-    monkeypatch.setattr(
-        cli_common, "required_assets",
-        lambda cfg: [AssetCheck("OpenCore image", Path("/tmp/oc.iso"), True, "")],
-    )
-
-    from osx_proxmox_next.domain import VmConfig
-    cfg = VmConfig(vmid=900, name="macos-sequoia", macos="sequoia", cores=8,
-                   memory_mb=16384, disk_gb=128, bridge="vmbr0", storage="local-lvm")
-    _auto_download_missing(cfg, tmp_path)
-    assert _stub_restrictevents["ensured"] == [tmp_path]
 
 
-def test_download_fetches_restrictevents(monkeypatch, tmp_path, _stub_restrictevents):
-    """`download` pulls the RestrictEvents kext zip alongside OpenCore."""
-    monkeypatch.setattr(
-        cli_module, "download_opencore",
-        lambda macos, dest_dir, on_progress=None, force=False: tmp_path / "oc.iso",
-    )
-    rc = run_cli(["download", "--macos", "sequoia", "--dest", str(tmp_path),
-                  "--opencore-only"])
-    assert rc == 0
-    assert _stub_restrictevents["downloaded"] == [False]
 
 
-def test_download_force_passes_through_to_restrictevents(
-    monkeypatch, tmp_path, _stub_restrictevents
-):
-    monkeypatch.setattr(
-        cli_module, "download_opencore",
-        lambda macos, dest_dir, on_progress=None, force=False: tmp_path / "oc.iso",
-    )
-    rc = run_cli(["download", "--macos", "sequoia", "--dest", str(tmp_path),
-                  "--opencore-only", "--force"])
-    assert rc == 0
-    assert _stub_restrictevents["downloaded"] == [True]
 
 
-def test_download_restrictevents_failure_is_non_fatal(monkeypatch, tmp_path, capsys):
-    """A RestrictEvents download error must not fail the download command."""
-    from osx_proxmox_next.downloader import DownloadError
-
-    monkeypatch.setattr(
-        cli_module, "download_opencore",
-        lambda macos, dest_dir, on_progress=None, force=False: tmp_path / "oc.iso",
-    )
-
-    def boom(dest_dir, on_progress=None, force=False):
-        raise DownloadError("offline")
-
-    monkeypatch.setattr(cli_module, "download_restrictevents", boom)
-    rc = run_cli(["download", "--macos", "sequoia", "--dest", str(tmp_path),
-                  "--opencore-only"])
-    assert rc == 0
-    out = capsys.readouterr().out
-    assert "memory warning fix skipped" in out
 
 
 def test_download_without_force_defaults_false(monkeypatch, tmp_path):
@@ -688,29 +584,6 @@ def test_cli_download_failure(monkeypatch, tmp_path):
     assert rc == 5
 
 
-def test_cli_apply_no_download_flag(monkeypatch):
-    from osx_proxmox_next.assets import AssetCheck
-    monkeypatch.setattr(
-        cli_common, "required_assets",
-        lambda cfg: [AssetCheck("OC", Path("/tmp/oc.iso"), False, "missing", downloadable=True)],
-    )
-    monkeypatch.setattr(
-        cli_common, "suggested_fetch_commands",
-        lambda cfg: ["# fetch oc"],
-    )
-    rc = run_cli([
-        "apply",
-        "--vmid", "900",
-        "--name", "macos-sequoia",
-        "--macos", "sequoia",
-        "--cores", "8",
-        "--memory", "16384",
-        "--disk", "128",
-        "--bridge", "vmbr0",
-        "--storage", "local-lvm",
-        "--no-download",
-    ])
-    assert rc == 3
 
 
 def test_cli_download_both_exclusive_flags(monkeypatch, tmp_path):
@@ -732,68 +605,9 @@ def test_cli_download_both_exclusive_flags(monkeypatch, tmp_path):
     assert rec_called == []
 
 
-def test_cli_auto_download_on_missing(monkeypatch, tmp_path):
-    from osx_proxmox_next.assets import AssetCheck
-    from osx_proxmox_next.executor import ApplyResult
-    from osx_proxmox_next.rollback import RollbackSnapshot
-
-    call_count = [0]
-
-    def fake_required_assets(cfg):
-        call_count[0] += 1
-        if call_count[0] == 1:
-            return [AssetCheck("OC", Path("/tmp/oc.iso"), False, "missing", downloadable=True)]
-        return [AssetCheck("OC", Path("/tmp/oc.iso"), True, "")]
-
-    monkeypatch.setattr(cli_common, "required_assets", fake_required_assets)
-    monkeypatch.setattr(cli_common, "auto_download_missing", lambda cfg, dest: None)
-    monkeypatch.setattr(
-        cli_module, "create_snapshot",
-        lambda vmid: RollbackSnapshot(vmid=vmid, path=tmp_path / "snap.conf"),
-    )
-    monkeypatch.setattr(
-        cli_module, "apply_plan",
-        lambda steps, execute=False: ApplyResult(ok=True, results=[], log_path=tmp_path / "log.txt"),
-    )
-    rc = run_cli([
-        "apply",
-        "--vmid", "900",
-        "--name", "macos-sequoia",
-        "--macos", "sequoia",
-        "--cores", "8",
-        "--memory", "16384",
-        "--disk", "128",
-        "--bridge", "vmbr0",
-        "--storage", "local-lvm",
-    ])
-    assert rc == 0
 
 
 
-def test_cli_apply_refreshes_stale_opencore(monkeypatch, tmp_path):
-    """A present but stale OpenCore image (prebuilt fallback) still triggers a refresh."""
-    from osx_proxmox_next.assets import AssetCheck
-    from osx_proxmox_next.executor import ApplyResult
-    from osx_proxmox_next.rollback import RollbackSnapshot
-
-    refreshed = []
-    monkeypatch.setattr(cli_common, "required_assets", lambda cfg: [
-        AssetCheck("OpenCore image", Path("/tmp/oc.iso"), True, "", downloadable=True, stale=True)])
-    monkeypatch.setattr(cli_common, "auto_download_missing", lambda cfg, dest: refreshed.append(dest))
-    monkeypatch.setattr(cli_common, "detect_iso_storage", lambda: [str(tmp_path)])
-    monkeypatch.setattr(
-        cli_module, "create_snapshot",
-        lambda vmid: RollbackSnapshot(vmid=vmid, path=tmp_path / "snap.conf"),
-    )
-    monkeypatch.setattr(
-        cli_module, "apply_plan",
-        lambda steps, execute=False: ApplyResult(ok=True, results=[], log_path=tmp_path / "log.txt"),
-    )
-    rc = run_cli(["apply", "--vmid", "900", "--name", "macos-sequoia", "--macos", "sequoia",
-                  "--cores", "8", "--memory", "16384", "--disk", "128", "--bridge", "vmbr0",
-                  "--storage", "local-lvm"])
-    assert rc == 0
-    assert refreshed == [tmp_path]
 
 
 def test_auto_download_includes_stale_opencore(monkeypatch, tmp_path):
@@ -918,7 +732,7 @@ def test_cli_uninstall_execute_success(monkeypatch, tmp_path, capsys):
     )
     monkeypatch.setattr(
         cli_module, "apply_plan",
-        lambda steps, execute=False: ApplyResult(ok=True, results=[], log_path=tmp_path / "log.txt"),
+        lambda steps, execute=False, **kwargs: ApplyResult(ok=True, results=[], log_path=tmp_path / "log.txt"),
     )
     rc = run_cli(["uninstall", "--vmid", "106", "--execute"])
     assert rc == 0
@@ -940,7 +754,7 @@ def test_cli_uninstall_execute_failure(monkeypatch, tmp_path):
     )
     monkeypatch.setattr(
         cli_module, "apply_plan",
-        lambda steps, execute=False: ApplyResult(ok=False, results=[], log_path=tmp_path / "log.txt"),
+        lambda steps, execute=False, **kwargs: ApplyResult(ok=False, results=[], log_path=tmp_path / "log.txt"),
     )
     rc = run_cli(["uninstall", "--vmid", "106", "--execute"])
     assert rc == 6
@@ -986,7 +800,7 @@ def test_cli_uninstall_vm_info_displayed(monkeypatch, tmp_path, capsys):
     )
     monkeypatch.setattr(
         cli_module, "apply_plan",
-        lambda steps, execute=False: ApplyResult(ok=True, results=[], log_path=tmp_path / "log.txt"),
+        lambda steps, execute=False, **kwargs: ApplyResult(ok=True, results=[], log_path=tmp_path / "log.txt"),
     )
     run_cli(["uninstall", "--vmid", "106", "--execute"])
     captured = capsys.readouterr()
@@ -1050,7 +864,7 @@ def test_cli_edit_execute_success(monkeypatch, tmp_path) -> None:
     )
     monkeypatch.setattr(
         cli_module, "apply_plan",
-        lambda steps, execute=False: ApplyResult(ok=True, results=[], log_path=tmp_path / "log.txt"),
+        lambda steps, execute=False, **kwargs: ApplyResult(ok=True, results=[], log_path=tmp_path / "log.txt"),
     )
     rc = run_cli(["edit", "--vmid", "900", "--cores", "4", "--execute"])
     assert rc == 0
@@ -1071,7 +885,7 @@ def test_cli_edit_execute_failure(monkeypatch, tmp_path) -> None:
     )
     monkeypatch.setattr(
         cli_module, "apply_plan",
-        lambda steps, execute=False: ApplyResult(ok=False, results=[], log_path=tmp_path / "log.txt"),
+        lambda steps, execute=False, **kwargs: ApplyResult(ok=False, results=[], log_path=tmp_path / "log.txt"),
     )
     rc = run_cli(["edit", "--vmid", "900", "--memory", "8192", "--execute"])
     assert rc == 7
@@ -1193,7 +1007,7 @@ def test_cli_clone_execute_success(monkeypatch, tmp_path, capsys) -> None:
     )
     monkeypatch.setattr(
         cli_module, "apply_plan",
-        lambda steps, execute=False: ApplyResult(ok=True, results=[], log_path=tmp_path / "log.txt"),
+        lambda steps, execute=False, **kwargs: ApplyResult(ok=True, results=[], log_path=tmp_path / "log.txt"),
     )
     rc = run_cli(["clone", "--source-vmid", "900", "--new-vmid", "901", "--execute"])
     assert rc == 0
@@ -1212,7 +1026,7 @@ def test_cli_clone_execute_failure(monkeypatch, tmp_path, capsys) -> None:
     )
     monkeypatch.setattr(
         cli_module, "apply_plan",
-        lambda steps, execute=False: ApplyResult(ok=False, results=[], log_path=tmp_path / "log.txt"),
+        lambda steps, execute=False, **kwargs: ApplyResult(ok=False, results=[], log_path=tmp_path / "log.txt"),
     )
     rc = run_cli(["clone", "--source-vmid", "900", "--new-vmid", "901", "--execute"])
     assert rc == 8
@@ -1316,7 +1130,7 @@ def test_cli_clone_execute_success_prints_apple_services(monkeypatch, tmp_path, 
     )
     monkeypatch.setattr(
         cli_module, "apply_plan",
-        lambda steps, execute=False: ApplyResult(ok=True, results=[], log_path=tmp_path / "log.txt"),
+        lambda steps, execute=False, **kwargs: ApplyResult(ok=True, results=[], log_path=tmp_path / "log.txt"),
     )
     rc = run_cli(["clone", "--source-vmid", "900", "--new-vmid", "901", "--execute"])
     assert rc == 0
@@ -1335,7 +1149,7 @@ def test_cli_clone_execute_no_apple_services_no_message(monkeypatch, tmp_path, c
     )
     monkeypatch.setattr(
         cli_module, "apply_plan",
-        lambda steps, execute=False: ApplyResult(ok=True, results=[], log_path=tmp_path / "log.txt"),
+        lambda steps, execute=False, **kwargs: ApplyResult(ok=True, results=[], log_path=tmp_path / "log.txt"),
     )
     rc = run_cli(["clone", "--source-vmid", "900", "--new-vmid", "901", "--execute", "--no-apple-services"])
     assert rc == 0
@@ -1372,7 +1186,7 @@ def test_cli_post_install_execute_success(monkeypatch, tmp_path, capsys) -> None
     from osx_proxmox_next.executor import ApplyResult
     monkeypatch.setattr(
         cli_module, "apply_plan",
-        lambda steps, execute=False: ApplyResult(ok=True, results=[], log_path=tmp_path / "log.txt"),
+        lambda steps, execute=False, **kwargs: ApplyResult(ok=True, results=[], log_path=tmp_path / "log.txt"),
     )
     rc = run_cli(["post-install", "--vmid", "102", "--execute"])
     assert rc == 0
@@ -1386,7 +1200,7 @@ def test_cli_post_install_execute_failure(monkeypatch, tmp_path, capsys) -> None
     from osx_proxmox_next.executor import ApplyResult
     monkeypatch.setattr(
         cli_module, "apply_plan",
-        lambda steps, execute=False: ApplyResult(ok=False, results=[], log_path=tmp_path / "log.txt"),
+        lambda steps, execute=False, **kwargs: ApplyResult(ok=False, results=[], log_path=tmp_path / "log.txt"),
     )
     rc = run_cli(["post-install", "--vmid", "102", "--execute"])
     assert rc == 9
@@ -1409,10 +1223,10 @@ def test_cli_apply_post_install_hint_correct(monkeypatch, tmp_path, capsys) -> N
                         lambda vmid: RollbackSnapshot(vmid=vmid, path=tmp_path / "snap.json"))
     monkeypatch.setattr(
         cli_module, "apply_plan",
-        lambda steps, execute=False: ApplyResult(ok=True, results=[], log_path=tmp_path / "log.txt"),
+        lambda steps, execute=False, **kwargs: ApplyResult(ok=True, results=[], log_path=tmp_path / "log.txt"),
     )
     rc = run_cli([
-        "apply", "--vmid", "102", "--name", "macos-tahoe",
+        "apply", "--execute", "--vmid", "102", "--name", "macos-tahoe",
         "--macos", "sequoia", "--cores", "8", "--memory", "16384",
         "--disk", "128", "--bridge", "vmbr0", "--storage", "local-lvm",
     ])
@@ -1522,7 +1336,7 @@ def test_apply_ok_says_the_picker_waits_for_enter(monkeypatch, capsys):
 
     monkeypatch.setattr(cli_mod, "create_snapshot", lambda vmid: None)
     monkeypatch.setattr(cli_mod, "apply_plan",
-                        lambda steps, execute: SimpleNamespace(ok=True, log_path="/tmp/a.log"))
+                        lambda steps, execute, **kwargs: SimpleNamespace(ok=True, log_path="/tmp/a.log"))
     config = SimpleNamespace(vmid=953)
     rc = cli_mod._handle_apply_command(SimpleNamespace(execute=True), config, [])
     out = capsys.readouterr().out

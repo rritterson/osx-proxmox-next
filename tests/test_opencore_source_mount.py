@@ -83,7 +83,7 @@ def test_opencore_source_mount(
         'YW=""; CL=""\n'
         'SRC_LOOP="$TEST_SRC_LOOP"; OC_SRC="$TMPDIR"\n'
         'setup_loop() { printf -v "$1" "%s" "$TEST_SRC_LOOP"; }\n'
-        'mount() { printf "%s" "$1" > "$MOUNT_LOG"; return "$MOUNT_EXIT"; }\n'
+        'mount() { if [ "$1" = "-o" ]; then shift 2; fi; printf "%s" "$1" > "$MOUNT_LOG"; return "$MOUNT_EXIT"; }\n'
         'safe_mount() { mount "$@"; }\n'
         "mountpoint() { return 0; }\n"
         + _source_mount_script(implementation)
