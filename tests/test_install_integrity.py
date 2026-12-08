@@ -108,7 +108,7 @@ def test_reject_zip_symlink(tmp_path):
     assert not (tmp_path / "work").exists()
 
 
-@pytest.mark.parametrize("fault", ["symlink", "writable", "relative", "traversal"])
+@pytest.mark.parametrize("fault", ["symlink", "writable", "relative", "traversal", "filesystem-root"])
 def test_unsafe_cache_directory_rejected(tmp_path, fault):
     cache = tmp_path / "cache"
     cache.mkdir()
@@ -120,8 +120,10 @@ def test_unsafe_cache_directory_rejected(tmp_path, fault):
         cache.chmod(0o777)
     elif fault == "relative":
         cache = Path("cache")
-    else:
+    elif fault == "traversal":
         cache = cache / ".."
+    else:
+        cache = Path("/")
     with pytest.raises(ValueError):
         install_guard.trusted_directory(cache)
 

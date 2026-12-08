@@ -18,8 +18,8 @@ from .oc_builder import is_current
 
 def trusted_directory(path: Path) -> None:
     """Reject aliases, writable ancestors and directories owned by another user."""
-    if not path.is_absolute() or ".." in path.parts:
-        raise ValueError("Use an absolute installation directory without parent traversal")
+    if not path.is_absolute() or path == path.parent or ".." in path.parts:
+        raise ValueError("Use an absolute installation directory below the filesystem root without parent traversal")
     for part in (*reversed(path.parents), path):
         mode = part.lstat()
         sticky_root = part != path and mode.st_uid == 0 and bool(mode.st_mode & stat.S_ISVTX)
