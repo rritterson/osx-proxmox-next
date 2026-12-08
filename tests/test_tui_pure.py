@@ -109,23 +109,24 @@ def test_a_preset_that_does_not_fit_the_host():
 
 # ── preflight fixes ──────────────────────────────────────────────────
 
-def test_ignore_msrs_fix_is_the_live_write_the_persist_line_and_the_initramfs(tmp_path):
-    sysfs = tmp_path / "ignore_msrs"
+def test_ignore_msrs_reports_the_live_value_and_requires_separate_review(tmp_path):
+    sysfs, conf = tmp_path / "ignore_msrs", tmp_path / "kvm.conf"
     sysfs.write_text("N\n")
-    check = _check_ignore_msrs(tmp_path / "kvm.conf", sysfs)
-    assert [c.display for c in check.fix] == [
-        "echo Y > /sys/module/kvm/parameters/ignore_msrs",
-        "echo 'options kvm ignore_msrs=Y' >> /etc/modprobe.d/kvm.conf",
-        "update-initramfs -k all -u"]
-    assert check.why.startswith("macOS hangs at the Apple logo")
+    check = _check_ignore_msrs(conf, sysfs)
+    assert check.fix == ()
+    assert "ignore_msrs=N" in check.details and "host-wide" in check.details
+    assert "administrator" in check.details
+    assert sysfs.read_text() == "N\n" and not conf.exists()
 
 
-def test_ignore_msrs_fix_skips_the_persist_line_when_it_is_already_there(tmp_path):
+def test_ignore_msrs_reports_persistent_setting_without_offering_a_write(tmp_path):
     sysfs, conf = tmp_path / "ignore_msrs", tmp_path / "kvm.conf"
     sysfs.write_text("N\n")
     conf.write_text("options kvm ignore_msrs=Y\n")
     check = _check_ignore_msrs(conf, sysfs)
-    assert [c.display for c in check.fix] == ["echo Y > /sys/module/kvm/parameters/ignore_msrs"]
+    assert check.fix == () and "setting: True" in check.details
+    assert sysfs.read_text() == "N\n"
+    assert conf.read_text() == "options kvm ignore_msrs=Y\n"
 
 
 def test_ignore_msrs_has_no_fix_without_a_kvm_module(tmp_path):
