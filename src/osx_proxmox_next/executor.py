@@ -39,6 +39,7 @@ def apply_plan(
     adapter: ProxmoxAdapter | None = None,
     on_step: StepCallback | None = None,
     install_audit: bool = False,
+    record_preview: bool = False,
 ) -> ApplyResult:
     if not execute:
         previews = []
@@ -49,7 +50,17 @@ def apply_plan(
             previews.append(result)
             if on_step:
                 on_step(idx, len(steps), step, result)
-        return ApplyResult(ok=True, results=previews, log_path=None)
+        log_path = None
+        if record_preview:
+            # Preserve an explicitly requested report for existing preview callers.
+            out_dir = Path.cwd() / "generated" / "logs"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            fd, name = tempfile.mkstemp(prefix="apply-", suffix=".log", dir=out_dir)
+            log_path = Path(name)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                for preview in previews:
+                    handle.write(preview.output + "\n")
+        return ApplyResult(ok=True, results=previews, log_path=log_path)
 
     out_dir = Path.cwd() / "generated" / "logs"
     if install_audit:

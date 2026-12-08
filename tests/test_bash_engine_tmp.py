@@ -352,7 +352,8 @@ def test_remove_refuses_a_symlink_where_the_directory_should_be(tmp_path):
 @needs_bash4
 def test_remove_refuses_a_directory_owned_by_someone_else(tmp_path):
     # Needs a second user: the test makes a root-owned dir with passwordless sudo (CI has it) and skips where there is none.
-    if os.geteuid() == 0 or subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode != 0:
+    if (os.geteuid() == 0 or not shutil.which("sudo")
+            or subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode != 0):
         pytest.skip("needs a non-root user with passwordless sudo, to make a directory another user owns")
     root = tmp_path / "root"
     root.mkdir()

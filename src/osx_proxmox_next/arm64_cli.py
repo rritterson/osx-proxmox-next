@@ -93,7 +93,7 @@ def _config(args: argparse.Namespace) -> Arm64Config:
 
 
 def _run_steps(steps: list, execute: bool) -> int:
-    result = apply_plan(steps, execute=execute)
+    result = apply_plan(steps, execute=True) if execute else apply_plan(steps, record_preview=True)
     for item in result.results:
         print(f"{'ok  ' if item.ok else 'FAIL'} {item.title}")
         if not item.ok:
