@@ -391,7 +391,7 @@ def patch_executor(monkeypatch, ok=True, tmp_path=None):
         return ApplyResult(ok, results, Path("/tmp/log"))
 
     monkeypatch.setattr("osx_proxmox_next.executor.apply_plan", fake_apply)
-    monkeypatch.setattr("osx_proxmox_next.rollback.create_snapshot", lambda vmid: None)
+    monkeypatch.setattr("osx_proxmox_next.rollback.create_snapshot", lambda vmid, **kwargs: None)
     return applied
 
 

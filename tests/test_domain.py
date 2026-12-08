@@ -188,9 +188,9 @@ def test_validate_installer_path_rejects_shell_meta() -> None:
     assert any("path" in i.lower() for i in issues)
 
 
-def test_validate_installer_path_accepts_normal() -> None:
+def test_validate_installer_path_requires_authenticated_managed_media() -> None:
     cfg = _valid_cfg(installer_path="/var/lib/vz/template/iso/macos.iso")
-    assert validate_config(cfg) == []
+    assert any("lack authentication evidence" in issue for issue in validate_config(cfg))
 
 
 # ── CPU model validation ──────────────────────────────────────────

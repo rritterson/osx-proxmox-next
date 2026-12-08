@@ -148,12 +148,13 @@ def test_bash_finish_removes_the_leftover_disk_first_and_starts_a_fresh_list(hos
 # ── the OpenCore disk of a running Mac leaves nothing behind ─────────
 
 @needs_bash4
-def test_bash_reading_the_opencore_disk_of_a_running_mac_refuses_and_leaves_no_map(host):
+def test_bash_reading_the_opencore_disk_of_a_running_mac_refuses_and_leaves_existing_maps_alone(host):
     (host.qm_dir / "status").write_text("running\n")
-    (host.qm_dir / "maps").write_text("pve-vm--9--disk--1p1\t(253:5)\npve-vm--9--disk--2p1\t(253:6)\n")
+    existing = "pve-vm--9--disk--1p1\t(253:5)\npve-vm--9--disk--2p1\t(253:6)\n"
+    (host.qm_dir / "maps").write_text(existing)
     out = host.run("driver_oc_kext 109 versions Lilu.kext\n", expect=1)
     assert "not stopped" in out.stderr
-    assert (host.qm_dir / "maps").read_text().strip() == ""           # the Mac's volumes carry no partition map afterwards
+    assert (host.qm_dir / "maps").read_text() == existing
 
 
 # ── the first boot that never reports ────────────────────────────────

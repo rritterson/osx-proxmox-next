@@ -60,7 +60,8 @@ osx-next-cli arm64 apply --vmid 310 --name macos27-runner --storage local-lvm \
 - `--template-file` is a golden LocalPolicy img4 for the same macOS build.
 - `--password-file` is the first macOS account's password. `--user` names the account (`snap` by default).
 - `--ipsw-file` copies an IPSW from the Proxmox host to the runner; that is the fastest path when the file is already there. Without it (and without a runner path in `--ipsw`) the runner runs `snapintosh fetch --build 26B131` before the restore.
-- The planner polls `qm guest cmd <vmid> network-get-interfaces` through the guest agent, then copies the inputs with `scp` and the host key at `/root/.ssh/osx-next-arm64-<vmid>`. Enable the guest agent (the plan does) and give the runner a reachable bridge.
+- The planner retrieves the runner's IPv4 address and Ed25519 SSH host key through its Proxmox guest agent. It verifies that host key on each transfer and uses `/root/.ssh/osx-next-arm64-<vmid>` as the login key. Give the runner a reachable bridge and keep its guest agent enabled.
+- The runner uses a dated Debian 13 cloud image and verifies the review-pinned SHA-512 digest before import. Quarantine any file at the pinned cache path whose digest disagrees before retrying.
 
 Progress is in `/var/lib/osx-next-arm64/status` inside the runner and in `/var/log/osx-next-arm64.log`. The values are `fetching-source`, `building`, `waiting-for-inputs`, `fetching-ipsw`, `installing-macos`, `firstboot`, `switching-kernel` and finally `ready`; a failed step says `failed: <command>`.
 

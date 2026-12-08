@@ -5,7 +5,7 @@ from collections.abc import Callable
 
 from ..executor import ApplyResult, StepResult, apply_plan
 from ..domain import PlanStep
-from ..rollback import RollbackSnapshot, create_snapshot
+from ..rollback import RollbackSnapshot
 
 log = logging.getLogger(__name__)
 
@@ -28,11 +28,6 @@ def run_live_install(
     steps: list[PlanStep],
     on_step: Callable[[int, int, PlanStep, StepResult | None], None] | None = None,
 ) -> tuple[ApplyResult, RollbackSnapshot | None]:
-    """Create a rollback snapshot then execute the live install plan.
-
-    Returns (ApplyResult, snapshot).
-    *on_step* is called on the background thread after each step.
-    """
-    snapshot = create_snapshot(vmid)
-    result = apply_plan(steps, execute=True, on_step=on_step)
-    return result, snapshot
+    """Create a new VM. An existing VM is a refusal, never a rollback target."""
+    result = apply_plan(steps, execute=True, on_step=on_step, install_audit=True)
+    return result, None

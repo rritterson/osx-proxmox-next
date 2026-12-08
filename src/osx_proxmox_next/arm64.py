@@ -10,7 +10,7 @@ import re
 from dataclasses import dataclass
 
 __all__ = [
-    "ARM64_LABEL", "ARM64_TAG", "DEBIAN_IMAGE_URL", "DEBIAN_SUMS_URL", "DEFAULT_SOURCE_REF", "DEFAULT_SOURCE_SHA256",
+    "ARM64_LABEL", "ARM64_TAG", "DEBIAN_IMAGE_URL", "DEBIAN_IMAGE_SHA512", "DEFAULT_SOURCE_REF", "DEFAULT_SOURCE_SHA256",
     "DEFAULT_SOURCE_URL", "Arm64Config", "KEY_DIR",
     "DEFAULT_CORES", "DEFAULT_DISK_GB", "DEFAULT_GUEST_PASSWORD", "DEFAULT_GUEST_USER", "DEFAULT_MEMORY_MB",
     "INSTALL_AUX", "INSTALL_DISK", "MIN_CORES", "MIN_DISK_GB", "MIN_MEMORY_MB",
@@ -37,8 +37,16 @@ UPLOAD_PASSWORD = f"{UPLOAD_DIR}/password"
 INSTALL_AUX = f"/home/{RUNNER_USER}/.local/share/snapintosh/vm/aux.img"
 INSTALL_DISK = f"/home/{RUNNER_USER}/.local/share/snapintosh/vm/install.raw"
 
-DEBIAN_IMAGE_URL = "https://cloud.debian.org/images/cloud/trixie/latest/debian-13-genericcloud-amd64.qcow2"
-DEBIAN_SUMS_URL = "https://cloud.debian.org/images/cloud/trixie/latest/SHA512SUMS"
+DEBIAN_IMAGE_BUILD = "20261208-2686"
+DEBIAN_IMAGE_URL = (
+    f"https://cloud.debian.org/images/cloud/trixie/{DEBIAN_IMAGE_BUILD}/"
+    f"debian-13-genericcloud-amd64-{DEBIAN_IMAGE_BUILD}.qcow2"
+)
+# Review the dated image and commit its digest together with the URL.
+DEBIAN_IMAGE_SHA512 = (
+    "8414e44f0a07f15e304020fdeae453fd4bccd68c4956172c77692fc4fb643124541"
+    "4283335fab49c2d8ab4fd1ccec62324910a0bb743496b7eb3d5277e35e8dd"
+)
 KEY_DIR = "/root/.ssh"              # on the Proxmox host: the runner's login key, one pair per runner (osx-next-arm64-<vmid>)
 
 # The runner downloads the arm64/ tree of this repository at {ref} and refuses a file whose sha256 differs. The ref must be a tag

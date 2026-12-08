@@ -14,17 +14,52 @@ from pathlib import Path
 import pytest
 
 from osx_proxmox_next import driver_oc, igpu_engine, oc_builder
-from osx_proxmox_next.planner import mount_oc_disk_script, stopped_guard
+from osx_proxmox_next.planner import build_post_install_plan, mount_oc_disk_script, stopped_guard
 from osx_proxmox_next.script_renderer import _partprobe_retry_snippet
 
 FAKES = {
     "qm": '''#!/bin/bash
 case "$1" in
   status) echo "status: $(cat "$FAKE/status")" ;;
-  config) echo "ide0: local-lvm:vm-9-disk-1,media=disk,size=1G"; echo "virtio0: local-lvm:vm-9-disk-2,size=64G" ;;
+  config)
+    if [ -f "$FAKE/wrong_owner" ]; then echo "ide0: ceph:vm-110-disk-1"; else echo "ide0: ceph:vm-109-disk-0,size=1G"; fi
+    echo "ide2: ceph:vm-109-disk-2"
+    ;;
+  set) echo "qm $*" >> "$FAKE/ledger" ;;
 esac
 ''',
-    "pvesm": '#!/bin/bash\n[ "$1" = path ] && echo "/dev/pve/${2#*:}"\nexit 0\n',
+    "pvesm": '#!/bin/bash\n[ "$1" = path ] && echo "rbd:ceph/vm-109-disk-0:id=test"\nexit 0\n',
+    "qemu-img": '''#!/bin/bash
+echo "qemu-img $*" >> "$FAKE/ledger"
+case "$1 $2" in
+  "info -f") echo '{"virtual-size":1073741824}' ;;
+  "convert -f")
+    [ ! -f "$FAKE/staging_fails" ] || exit 5
+    for last; do :; done
+    touch "$last"
+    ;;
+  "convert -n") [ ! -f "$FAKE/writeback_fails" ] || exit 5 ;;
+  "compare -f") [ ! -f "$FAKE/readback_fails" ] || exit 5 ;;
+  *) exit 7 ;;
+esac
+''',
+    "guestmount": '''#!/bin/bash
+echo "guestmount $*" >> "$FAKE/ledger"
+[ ! -f "$FAKE/mount_fails" ] || exit 1
+for dir; do :; done
+mkdir -p "$dir/EFI/OC/Kexts"
+if [ ! -f "$FAKE/missing_plist" ]; then
+  python3 -I -c 'import plistlib, sys; plistlib.dump({"Misc": {"Boot": {"Timeout": 0}}}, sys.stdout.buffer)' > "$dir/EFI/OC/config.plist"
+fi
+touch "$dir/.mounted"
+while [ -e "$dir/.mounted" ]; do /bin/sleep .01; done
+''',
+    "guestunmount": '''#!/bin/bash
+echo "guestunmount $*" >> "$FAKE/ledger"
+if [ -f "$1/EFI/OC/config.plist" ]; then cp "$1/EFI/OC/config.plist" "$FAKE/last.plist"; fi
+rm "$1/.mounted"
+''',
+    "mountpoint": '#!/bin/bash\nfor last; do :; done\ntest -e "$last/.mounted"\n',
     "lvs": '#!/bin/bash\n[ -f "$FAKE/no_lv" ] && exit 5\nexit 0\n',
     "lvchange": '#!/bin/bash\n[ -f "$FAKE/lvchange_fails" ] && exit 5\nexit 0\n',
     "losetup": '''#!/bin/bash
@@ -55,7 +90,7 @@ for last; do :; done
 grep -vx "$last" "$FAKE/mounts" > "$FAKE/mounts.new"; mv "$FAKE/mounts.new" "$FAKE/mounts"
 ''',
     "sync": "#!/bin/bash\nexit 0\n",
-    "sleep": "#!/bin/bash\nexit 0\n",
+    "sleep": "#!/bin/bash\n/bin/sleep .01\n",
     "mkfs.fat": "#!/bin/bash\nexit 0\n",
     "sgdisk": "#!/bin/bash\nexit 0\n",
     "truncate": "#!/bin/bash\nexit 0\n",
@@ -104,13 +139,13 @@ def assert_clean(host: Path) -> None:
 
 
 SCRIPTS = {
-    "read": lambda: driver_oc.kext_script("9", [["versions", "WhateverXe.kext"]]),
-    "replace": lambda: driver_oc.kext_script("9", [["replace", "Lilu.kext", "/nonexistent.zip", "0" * 64]]),
-    "mount-rw": lambda: mount_oc_disk_script("9") + "true",
-    "mount-ro-stopped-only": lambda: mount_oc_disk_script("9", ro=True, require_stopped=True) + "true",
+    "read": lambda: driver_oc.kext_script("109", [["versions", "WhateverXe.kext"]]),
+    "replace": lambda: driver_oc.kext_script("109", [["replace", "Lilu.kext", "/nonexistent.zip", "0" * 64]]),
+    "mount-rw": lambda: mount_oc_disk_script("109") + "true",
+    "mount-ro-stopped-only": lambda: mount_oc_disk_script("109", ro=True) + "true",
 }
 # what makes a path stop early, and what the path must still have done (or not done) by then
-FAILURES = ["status-running", "no-lv", "lvchange_fails", "losetup_fails", "no_part", "mount_fails", None]
+FAILURES = ["status-running", "wrong_owner", "staging_fails", "missing_plist", "mount_fails", None]
 
 
 @pytest.mark.parametrize("name", sorted(SCRIPTS))
@@ -120,7 +155,9 @@ def test_every_opencore_access_path_leaves_no_map_loop_or_mount_whatever_stops_i
         (host / "status").write_text("running")
     elif failure:
         (host / failure).write_text("1")
-    walk(host, SCRIPTS[name]())
+    code, output = walk(host, SCRIPTS[name]())
+    assert (code == 0) == (failure is None and name != "replace"), output
+    assert not any("qemu-img convert -n" in entry for entry in ledger(host))
     assert_clean(host)
 
 
@@ -129,6 +166,34 @@ def test_a_refused_read_of_a_running_mac_touches_no_device_at_all(host):
     code, out = walk(host, SCRIPTS["read"]())
     assert code != 0 and "not stopped" in out
     assert ledger(host) == [] and open_things(host) == {"loops": [], "mounts": []}
+
+
+@pytest.mark.parametrize("failure", ["writeback_fails", "readback_fails", None])
+def test_post_install_verifies_rbd_write_before_detaching_recovery(host, failure):
+    import plistlib
+
+    if failure:
+        (host / failure).touch()
+    commands = " && ".join(step.command for step in build_post_install_plan(109))
+    code, output = walk(host, commands)
+    events = ledger(host)
+    assert "rbd:ceph/vm-109-disk-0:id=test" in events[0]
+    assert any("guestmount" in entry and ":vfat" in entry for entry in events)
+    writeback = next(i for i, entry in enumerate(events) if "qemu-img convert -n" in entry)
+    assert plistlib.loads((host / "last.plist").read_bytes())["Misc"]["Boot"]["Timeout"] > 0
+    if failure:
+        assert code != 0 and not any(entry.startswith("qm set") for entry in events)
+    else:
+        assert code == 0, output
+        assert events[writeback + 1].startswith("qemu-img compare -f raw -F raw")
+        assert events[writeback + 2] == "qm set 109 --boot order=ide0;virtio0 --delete ide2"
+
+
+def test_standalone_uses_the_same_disk_helper():
+    root = Path(__file__).resolve().parents[1]
+    helper = (root / "src/osx_proxmox_next/data/oc_disk.sh").read_text()
+    standalone = (root / "scripts/bash/osx-proxmox-next.sh").read_text()
+    assert helper in standalone
 
 
 def test_the_partprobe_retry_does_nothing_without_a_loop_device(host):

@@ -11,7 +11,7 @@ def test_apply_plan_dry_run_creates_success_results() -> None:
     result = apply_plan(steps, execute=False)
     assert result.ok is True
     assert result.results[0].ok is True
-    assert result.log_path.exists()
+    assert result.log_path is None
 
 
 def test_apply_plan_live_with_callback(monkeypatch):

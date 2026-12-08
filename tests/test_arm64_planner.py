@@ -4,7 +4,7 @@ from __future__ import annotations
 import pytest
 
 from arm64_fakes import REF, RENDERER_SHA, SHA
-from osx_proxmox_next.arm64 import ARM64_TAG, DEBIAN_IMAGE_URL, DEBIAN_SUMS_URL, Arm64Config
+from osx_proxmox_next.arm64 import ARM64_TAG, DEBIAN_IMAGE_BUILD, DEBIAN_IMAGE_SHA512, DEBIAN_IMAGE_URL, Arm64Config
 from osx_proxmox_next.arm64_cloudinit import (
     INSTALL_DIR,
     LOG_PATH,
@@ -61,7 +61,7 @@ def test_the_runner_console_is_the_std_vga_and_the_serial_port_stays():
 def test_disk_comes_from_the_chosen_storage_and_is_grown():
     steps = build_arm64_plan(cfg(disk_gb=150))
     assert by_title(steps, "Import the disk").argv[3:5] == ["--scsi0", (
-        f"sn850x:0,import-from={IMAGE_DIR}/debian-13-genericcloud-amd64.qcow2,discard=on,ssd=1,iothread=1")]
+        f"sn850x:0,import-from={IMAGE_DIR}/debian-13-genericcloud-amd64-{DEBIAN_IMAGE_BUILD}.qcow2,discard=on,ssd=1,iothread=1")]
     assert by_title(steps, "Grow the disk").argv == ["qm", "resize", "478", "scsi0", "150G"]
     assert by_title(steps, "Set up cloud-init").argv[4] == "sn850x:cloudinit"
 
@@ -115,11 +115,12 @@ def test_cloud_init_uses_vendor_data_so_proxmox_keeps_the_user_and_key():
     assert argv[argv.index("--ciuser") + 1] == "snapintosh" and "--cipassword" not in argv
 
 
-def test_the_image_fetch_gets_its_urls_as_arguments_and_checks_the_checksum():
+def test_the_image_fetch_gets_a_dated_url_and_fixed_digest():
     step = by_title(build_arm64_plan(cfg()), "Fetch the Debian 13 cloud image")
     assert step.argv[:3] == ["bash", "-c", step.argv[2]] and step.argv[3] == "_"
-    assert step.argv[4:] == [DEBIAN_IMAGE_URL, DEBIAN_SUMS_URL, f"{IMAGE_DIR}/debian-13-genericcloud-amd64.qcow2"]
-    assert "sha512 -c" in step.argv[2] and "shasum -a 512" in step.argv[2]
+    assert step.argv[4:7] == [DEBIAN_IMAGE_URL, DEBIAN_IMAGE_SHA512, f"{IMAGE_DIR}/{DEBIAN_IMAGE_URL.rsplit('/', 1)[-1]}"]
+    assert "latest" not in DEBIAN_IMAGE_URL and len(DEBIAN_IMAGE_SHA512) == 128
+    assert "sha512sum --check" in step.argv[2]
     assert DEBIAN_IMAGE_URL not in step.argv[2]
 
 
@@ -287,31 +288,68 @@ def test_the_renderer_override_reaches_the_build_only_when_set():
     assert "build --m2b -j" in custom.split("RENDERER_SHA256=")[1]
 
 
-def test_a_cached_debian_image_that_is_out_of_date_is_replaced(tmp_path):
-    """Audit item: the cache was trusted by name. A stale file must be downloaded again and the checksum checked after."""
+def test_the_debian_pin_controls_both_downloads_and_reuse(tmp_path):
     import hashlib
     new = b"new image"
     want = hashlib.sha512(new).hexdigest()
     env = _stub_bin(tmp_path, curl=(
-        'while [ $# -gt 0 ]; do case "$1" in -o) out=$2; shift;; http*) url=$1;; esac; shift; done\n'
-        f'case "$url" in *SHA512SUMS) echo "{want}  debian-13-genericcloud-amd64.qcow2";; *) printf %s "{new.decode()}" > "$out";; esac\n'))
+        'while [ $# -gt 0 ]; do case "$1" in -o) out=$2; shift;; esac; shift; done\n'
+        f'printf %s "{new.decode()}" > "$out"\n'))
     step = by_title(build_arm64_plan(cfg()), "Fetch the Debian 13 cloud image")
     dest = tmp_path / "debian-13-genericcloud-amd64.qcow2"
-    dest.write_bytes(b"old image")
-    result = _run_step(step, env, (6, str(dest)))
+    # Cache path trust is tested separately. This shell fixture tests the digest and promotion.
+    result = _run_step(step, env, (5, want), (6, str(dest)), (7, "/bin/true"))
     assert result.returncode == 0, result.stderr + result.stdout
-    assert "out of date" in result.stdout and dest.read_bytes() == new
-    again = _run_step(step, env, (6, str(dest)))
-    assert again.returncode == 0 and "out of date" not in again.stdout
+    assert dest.read_bytes() == new
+    dest.write_bytes(b"old image")
+    result = _run_step(step, env, (5, want), (6, str(dest)), (7, "/bin/true"))
+    assert result.returncode != 0 and "quarantine" in result.stderr
+    assert dest.read_bytes() == b"old image"
 
 
-def test_a_download_that_does_not_match_the_published_checksum_fails(tmp_path):
+def test_a_download_that_does_not_match_the_reviewed_digest_is_never_promoted(tmp_path):
     env = _stub_bin(tmp_path, curl=(
-        'while [ $# -gt 0 ]; do case "$1" in -o) out=$2; shift;; http*) url=$1;; esac; shift; done\n'
-        'case "$url" in *SHA512SUMS) echo "' + "0" * 128 + '  debian-13-genericcloud-amd64.qcow2";; *) echo tampered > "$out";; esac\n'))
+        'while [ $# -gt 0 ]; do case "$1" in -o) out=$2; shift;; esac; shift; done\n'
+        'echo different > "$out"\n'))
     step = by_title(build_arm64_plan(cfg()), "Fetch the Debian 13 cloud image")
-    result = _run_step(step, env, (6, str(tmp_path / "debian-13-genericcloud-amd64.qcow2")))
-    assert result.returncode != 0 and "FAILED" in result.stdout + result.stderr
+    dest = tmp_path / "debian-13-genericcloud-amd64.qcow2"
+    result = _run_step(step, env, (6, str(dest)), (7, "/bin/true"))
+    assert result.returncode != 0 and "disagrees with the reviewed digest" in result.stderr
+    assert not dest.exists()
+
+
+@pytest.mark.parametrize("verified", [True, False])
+def test_upload_binds_the_ssh_host_key_to_the_runner(tmp_path, verified):
+    import base64
+    import json
+    import shlex
+
+    key = base64.b64encode(b"\0\0\0\x0bssh-ed25519\0\0\0 " + b"\x55" * 32).decode()
+    password = tmp_path / "password"
+    password.touch()
+    ssh_args = tmp_path / "ssh"
+    transferred = tmp_path / "transferred"
+    known_hosts = tmp_path / "observed-host-key"
+    response = json.dumps({"exited": 1, "exitcode": 0, "out-data": f"ssh-ed25519 {key if verified else 'invalid'}"})
+    ssh = f'printf "%s\\n" "$@" >> {shlex.quote(str(ssh_args))}\n'
+    ssh += 'for arg; do case "$arg" in UserKnownHostsFile=*) path=$(cut -d= -f2- <<<"$arg");; esac; done\n'
+    ssh += f'cat "$path" > {shlex.quote(str(known_hosts))}\n'
+    env = _stub_bin(tmp_path, ssh=ssh, scp=f'touch {shlex.quote(str(transferred))}\n', qm=(
+        'case "$1 $2" in\n'
+        ' "guest cmd") echo \'[{"name":"eth0","ip-addresses":[{"ip-address-type":"ipv4","ip-address":"192.0.2.10"}]}]\' ;;\n'
+        f' "guest exec") printf "%s\\n" {shlex.quote(response)} ;;\n'
+        ' *) echo "tags: osx-next-arm64" ;;\n'
+        'esac\n'),
+        sleep='/bin/sleep .01\n')
+    step = by_title(build_arm64_plan(cfg(password_file=str(password))), "Upload the install inputs")
+    result = _run_step(step, env, (15, "2"))
+    assert (result.returncode == 0) == verified, result.stdout + result.stderr
+    assert transferred.exists() == verified
+    if verified:
+        assert "StrictHostKeyChecking=yes" in ssh_args.read_text()
+        assert known_hosts.read_text() == f"osx-next-runner-478 ssh-ed25519 {key}\n"
+    else:
+        assert not ssh_args.exists()
 
 
 def test_a_vm_without_the_wizard_tag_is_never_stopped_or_destroyed(tmp_path):

@@ -37,10 +37,11 @@ These flags are shared by `apply` and `plan`:
 |------|------|----------|-------------|
 | `--vmid` | int | Yes | VM ID (100-999999) |
 | `--name` | string | Yes | VM display name |
-| `--macos` | string | Yes | Target version: `monterey`, `ventura`, `sonoma`, `sequoia`, `tahoe` |
-| `--cores` | int | Yes | CPU cores (power of 2) |
-| `--memory` | int | Yes | RAM in MB (minimum 4096) |
-| `--disk` | int | Yes | Disk size in GB (minimum 64) |
+| `--profile` | string | No | `standard` or `headless-ci` |
+| `--macos` | string | Standard only | Target version: `monterey`, `ventura`, `sonoma`, `sequoia`, `tahoe` |
+| `--cores` | int | Standard only | CPU cores (power of 2) |
+| `--memory` | int | Standard only | RAM in MB (minimum 4096) |
+| `--disk` | int | Standard only | Disk size in GB (minimum 64) |
 | `--bridge` | string | Yes | Network bridge (e.g., `vmbr0`) |
 | `--storage` | string | Yes | Proxmox storage target (e.g., `local-lvm`) |
 | `--iso-dir` | string | No | Custom directory for ISO/recovery images |
@@ -50,13 +51,17 @@ These flags are shared by `apply` and `plan`:
 | `--apple-services` | flag | No | Enable iCloud/iMessage/FaceTime support |
 | `--verbose-boot` | flag | No | Show kernel log instead of Apple logo |
 | `--no-smbios` | flag | No | Skip SMBIOS generation entirely |
-| `--no-download` | flag | No | Skip auto-download of missing assets |
 | `--smbios-serial` | string | No | Custom serial number |
 | `--smbios-uuid` | string | No | Custom UUID |
 | `--smbios-mlb` | string | No | Custom MLB (Main Logic Board) |
 | `--smbios-rom` | string | No | Custom ROM value |
 | `--smbios-model` | string | No | Custom Mac model (e.g., `MacPro7,1`) |
-| `--installer-path` | string | No | Path to installer image |
+
+The headless CI profile defaults to Tahoe, 4 cores, 8192 MiB RAM and a
+100 GiB disk. It requires an explicit private asset directory, bridge,
+VLAN tag and RBD storage ID. Prepare verified media with `download`
+before live `apply --execute`. See the
+[pinned installation guide](https://github.com/rritterson/osx-proxmox-next/blob/main/security/INSTALL.md).
 
 ## edit -- Flags
 

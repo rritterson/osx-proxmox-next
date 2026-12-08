@@ -3,6 +3,12 @@
 # Copyright (c) 2024-2026 Wassim Mehanna (lucid-fabrics)
 # License: MIT | https://github.com/lucid-fabrics/osx-proxmox-next/blob/main/LICENSE
 
+if [[ "$EUID" == 0 ]]; then
+  export PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root LC_ALL=C.UTF-8
+  unset BASH_ENV ENV PYTHONPATH PYTHONHOME CDPATH TMPDIR
+  export PYTHONSAFEPATH=1 PYTHONNOUSERSITE=1
+fi
+
 function header_info {
   clear
   cat <<"EOF"
@@ -92,7 +98,6 @@ declare -A SMBIOS_MODELS=(
 )
 
 # ── OpenCore ISO fallback URL (used only when local assembly fails) ──
-OC_URL="https://github.com/lucid-fabrics/osx-proxmox-next/releases/download/assets/opencore-osx-proxmox-vm.iso"
 
 # ── OpenCore component pins (keep in sync with src/osx_proxmox_next/oc_builder.py) ──
 # The boot image is assembled locally from these upstream releases, each
@@ -121,19 +126,15 @@ declare -A OC_COMPONENT_SHA256=(
 )
 
 set -euo pipefail
-trap 'error_handler $LINENO "$BASH_COMMAND"' ERR
+# These are handles allocated by this process. Caller values are never ownership proof.
+unset GPU_ENGINE_DIR GPU_ENGINE_OWNER GPU_ENGINE_ROOT VMID TEMP_DIR BUILD_SRC_MNT BUILD_DEST_MNT RECOVERY_MNT BUILD_SRC_LOOP BUILD_LOOP RLOOP
+trap 'error_handler $?' ERR
 trap cleanup EXIT
-# The GPU engine directory is made by this process (gpu_engine_setup): a value from the environment is never trusted.
-unset GPU_ENGINE_DIR GPU_ENGINE_OWNER GPU_ENGINE_ROOT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 function error_handler() {
-  local exit_code="$?"
-  local line_number="$1"
-  local command="$2"
-  local error_message="${RD}[ERROR]${CL} in line ${RD}$line_number${CL}: exit code ${RD}$exit_code${CL}: while executing command ${YW}$command${CL}"
-  if [ "${JSON_OUTPUT:-no}" == yes ]; then echo -e "\n$error_message\n" >&2; else echo -e "\n$error_message\n"; fi
-  trap - ERR  # Prevent recursion if cleanup_vmid fails
-  cleanup_vmid
+  printf 'ERROR: a maintenance command failed (status %s). Review completed operations.\n' "$1" >&2
 }
 
 function get_valid_nextid() {
@@ -153,14 +154,6 @@ function get_valid_nextid() {
   echo "$try_id"
 }
 
-function cleanup_vmid() {
-  if [ -z "${VMID:-}" ]; then return; fi
-  if qm status "$VMID" &>/dev/null; then
-    qm stop "$VMID" &>/dev/null
-    qm destroy "$VMID" --purge &>/dev/null
-  fi
-}
-
 function cleanup() {
   local mnt loop
   # (defined further down: a run that ends before the script has been read as far as that has no engine dir)
@@ -174,7 +167,7 @@ function cleanup() {
     [ -n "$loop" ] && { losetup -d "$loop" 2>/dev/null || true; }
   done
   popd >/dev/null 2>/dev/null || true
-  rm -rf "${TEMP_DIR:-}"
+  if [[ -n ${TEMP_DIR:-} ]]; then rm -rf --one-file-system -- "$TEMP_DIR"; fi
 }
 
 function msg_info() {
@@ -1135,20 +1128,111 @@ function unattended_wait_first_reboot() {
 # recovery is detached that guard has done its job, and left in place every
 # later boot waits for a return. Mirrors planner._restore_picker_timeout_script.
 # Non-fatal: returns 1 when the disk could not be patched.
-function restore_picker_timeout() {
-  local vmid="$1" vol path loop mnt rc=1 _i
-  vol=$(qm config "$vmid" 2>/dev/null | sed -n 's/^ide0: \([^,]*\).*/\1/p')
-  [ -n "$vol" ] || return 1
-  path=$(pve_vol_path "$vol") || return 1
-  loop=$(losetup -fP --show "$path" 2>/dev/null) || return 1
-  for _i in 1 2 3 4 5; do
-    partprobe "$loop" 2>/dev/null || true
-    [ -b "${loop}p1" ] && break
+# BEGIN shared OpenCore disk access (src/osx_proxmox_next/data/oc_disk.sh)
+# shellcheck shell=bash
+# Shared with the standalone maintenance script. The guest filesystem is
+# parsed by the libguestfs appliance, never by the host filesystem driver.
+OC_PID='' OC_MNT='' OC_WORK=''
+
+oc_close() {
+  if [[ -n ${OC_PID:-} ]]; then
+    if mountpoint -q -- "$OC_MNT"; then
+      guestunmount "$OC_MNT" || return 1
+    elif kill -0 "$OC_PID" 2>/dev/null; then
+      kill "$OC_PID" 2>/dev/null || true
+    fi
+    wait "$OC_PID" || return 1
+    OC_PID=''
+  fi
+}
+
+oc_cleanup() {
+  oc_close || true
+  if [[ -n ${OC_WORK:-} ]] && ! mountpoint -q -- "$OC_MNT"; then
+    rm -rf --one-file-system -- "$OC_WORK"
+  fi
+}
+
+oc_stopped() {
+  [[ $(qm status "$OC_VMID") == "status: stopped" ]]
+}
+
+oc_open() {
+  OC_VMID=$1 OC_MODE=$2 OC_WORK='' OC_MNT='' OC_PID=''
+  [[ "$OC_VMID" =~ ^[0-9]{3,6}$ ]] || return 1
+  oc_stopped || { echo 'The Mac is not stopped, so its OpenCore disk is not touched.' >&2; return 1; }
+  { command -v qemu-img && command -v guestmount && command -v guestunmount; } >/dev/null \
+    || { echo 'ERROR: qemu-img and libguestfs-tools are required' >&2; return 1; }
+  local ref info
+  OC_CONFIG=$(qm config "$OC_VMID") || return 1
+  ref=$(sed -n '/^\[/q; s/^ide0: \([^,]*\).*/\1/p' <<<"$OC_CONFIG")
+  if ! [[ "$ref" =~ ^[A-Za-z0-9_-]+:(($OC_VMID)/)?vm-$OC_VMID-disk-[0-9]+(\.(raw|qcow2))?$ ]]; then
+    echo 'ERROR: ide0 is not a supported OpenCore volume owned by this VM' >&2
+    return 1
+  fi
+  OC_PATH=$(pvesm path "$ref") || return 1
+  OC_FORMAT=raw
+  case "$OC_PATH" in
+    rbd:*) ;;
+    /dev/zvol/*|/dev/rbd*) [[ -b "$OC_PATH" ]] || return 1 ;;
+    /dev/*)
+      if lvs "$OC_PATH" >/dev/null 2>&1; then lvchange -ay -K "$OC_PATH" || return 1; fi
+      [[ -b "$OC_PATH" ]] || return 1 ;;
+    /*.qcow2) [[ -f "$OC_PATH" && ! -L "$OC_PATH" ]] || return 1; OC_FORMAT=qcow2 ;;
+    /*.raw) [[ -f "$OC_PATH" && ! -L "$OC_PATH" ]] || return 1 ;;
+    *) echo 'ERROR: unsupported OpenCore storage path' >&2; return 1 ;;
+  esac
+  info=$(qemu-img info -f "$OC_FORMAT" --output=json "$OC_PATH") || return 1
+  if ! python3 -I -c '
+import json, sys
+d = json.load(sys.stdin)
+sys.exit(not (0 < d.get("virtual-size", 0) <= 2 * 1024**3
+             and not d.get("backing-filename") and not d.get("format-specific", {}).get("data", {}).get("data-file")))
+' <<<"$info"; then
+    echo 'ERROR: OpenCore image exceeds 2 GiB or has external storage dependencies' >&2
+    return 1
+  fi
+
+  OC_WORK=$(mktemp -d /tmp/osx-next-efi.XXXXXXXX) || return 1
+  OC_MNT="$OC_WORK/efi"
+  OC_IMAGE="$OC_WORK/opencore.raw"
+  mkdir -- "$OC_MNT" || return 1
+  qemu-img convert -f "$OC_FORMAT" -O raw "$OC_PATH" "$OC_IMAGE" || return 1
+  LIBGUESTFS_BACKEND=direct guestmount --no-fork "--$OC_MODE" --format=raw -a "$OC_IMAGE" \
+    -m /dev/sda1:/:nodev,nosuid,noexec:vfat "$OC_MNT" </dev/null &
+  OC_PID=$!
+  local i
+  for ((i=0; i<60; i++)); do
+    if mountpoint -q -- "$OC_MNT"; then
+      [[ -f "$OC_MNT/EFI/OC/config.plist" && ! -L "$OC_MNT/EFI/OC/config.plist" ]]
+      return
+    fi
+    kill -0 "$OC_PID" 2>/dev/null || break
     sleep 1
   done
-  mnt=$(mktemp -d)
-  if [ -b "${loop}p1" ] && mount "${loop}p1" "$mnt" 2>/dev/null; then
-    if OC_PLIST="$mnt/EFI/OC/config.plist" OC_TIMEOUT="$PICKER_TIMEOUT_INSTALLED" python3 -c '
+  echo 'ERROR: libguestfs could not open the OpenCore FAT partition' >&2
+  return 1
+}
+
+oc_commit() {
+  oc_close || return 1
+  [[ "$OC_MODE" == rw ]] || return 0
+  if ! oc_stopped || [[ $(qm config "$OC_VMID") != "$OC_CONFIG" ]]; then
+    echo 'ERROR: VM state or disk assignment changed during OpenCore editing' >&2
+    return 1
+  fi
+  # -n opens the existing local volume or librbd image. Do not create a
+  # different target. Copy zeros as well so removed EFI files stay removed.
+  qemu-img convert -n -S 0 -f raw -O "$OC_FORMAT" "$OC_IMAGE" "$OC_PATH" &&
+    qemu-img compare -f raw -F "$OC_FORMAT" "$OC_IMAGE" "$OC_PATH"
+}
+# END shared OpenCore disk access
+
+function restore_picker_timeout() (
+  trap oc_cleanup EXIT
+  trap 'exit 130' INT TERM
+  oc_open "$1" rw || return 1
+  OC_PLIST="$OC_MNT/EFI/OC/config.plist" OC_TIMEOUT="$PICKER_TIMEOUT_INSTALLED" python3 -I -c '
 import os, plistlib
 p = os.environ["OC_PLIST"]
 with open(p, "rb") as f:
@@ -1156,41 +1240,22 @@ with open(p, "rb") as f:
 c["Misc"]["Boot"]["Timeout"] = int(os.environ["OC_TIMEOUT"])
 with open(p, "wb") as f:
     plistlib.dump(c, f)
-'; then
-      # plistlib emits self-closing tags that OpenCore's OcXmlLib rejects
-      sed -i 's|<array/>|<array></array>|g; s|<dict/>|<dict></dict>|g; s|<data/>|<data></data>|g' \
-        "$mnt/EFI/OC/config.plist" && rc=0
-    fi
-    sync
-    umount "$mnt" 2>/dev/null || true
-  fi
-  losetup -d "$loop" 2>/dev/null || true
-  rmdir "$mnt" 2>/dev/null || true
-  return "$rc"
-}
+' &&
+    sed -i 's|<array/>|<array></array>|g; s|<dict/>|<dict></dict>|g; s|<data/>|<data></data>|g' "$OC_MNT/EFI/OC/config.plist" &&
+    oc_commit
+)
 
-# Bash equivalent of `osx-next-cli post-install`: run once the installer has
-# rebooted the first time (VM stopped). Detaches recovery, restores the
-# picker's auto-boot and boots OpenCore first.
 function post_install() {
-  local vmid="$1"
-  [[ "$vmid" =~ ^[0-9]+$ ]] || { msg_error "Usage: osx-proxmox-next.sh post-install <vmid>"; exit 1; }
-  qm status "$vmid" 2>/dev/null | grep -q 'status: stopped' || {
-    msg_error "VM $vmid is not stopped. Stop it first: qm stop $vmid"; exit 1; }
-  if qm config "$vmid" | grep -q '^ide2:'; then
-    qm set "$vmid" --delete ide2 >/dev/null
-    msg_ok "Detached the recovery disk"
-  fi
-  local rc=0
-  if restore_picker_timeout "$vmid"; then
-    msg_ok "Boot picker auto-boots after ${PICKER_TIMEOUT_INSTALLED}s again"
+  local vmid="$1" config
+  [[ "$vmid" =~ ^[0-9]+$ ]] || { msg_error "Usage: osx-proxmox-next.sh post-install <vmid>"; return 1; }
+  restore_picker_timeout "$vmid" || { msg_error "Could not patch OpenCore; recovery remains attached"; return 1; }
+  config=$(qm config "$vmid") || return 1
+  if grep -q '^ide2:' <<<"$config"; then
+    qm set "$vmid" --delete ide2 --boot "order=ide0;virtio0" || return 1
   else
-    msg_error "Could not patch the OpenCore disk; the picker will keep waiting for return"
-    rc=1
+    qm set "$vmid" --boot "order=ide0;virtio0" || return 1
   fi
-  qm set "$vmid" --boot "order=ide0;virtio0" >/dev/null
   msg_ok "Boot order set to OpenCore first"
-  return "$rc"
 }
 
 # ── Vendor-neutral GPU helpers begin ──
@@ -1453,24 +1518,14 @@ function nullmoth_detect_macos() {
 
 # Mount the VM's ide0 (OpenCore) disk, run the shared patcher, unmount.
 # $1 vmid, $2 attach|detach|restore, $3 AMFIPass zip (attach only).
-function nullmoth_oc_patch() {
-  local nkept=0 vmid="$1" action="$2" zip="${3:-}" vol path loop mnt rc=1 _i old_trap
-  vol=$(qm config "$vmid" 2>/dev/null | sed -n 's/^ide0: \([^,]*\).*/\1/p')
-  [ -n "$vol" ] || { echo "ERROR: no ide0 (OpenCore) disk found"; return 1; }
-  path=$(pve_vol_path "$vol") || return 1
-  loop=$(losetup -fP --show "$path" 2>/dev/null) || return 1
-  for _i in 1 2 3 4 5 6 7 8 9 10; do
-    partprobe "$loop" 2>/dev/null || true
-    [ -b "${loop}p1" ] && break
-    sleep 1
-  done
-  mnt=$(mktemp -d)
-  old_trap=$(trap -p INT TERM)
-  # shellcheck disable=SC2064
-  trap "umount '$mnt' 2>/dev/null; losetup -d '$loop' 2>/dev/null; rmdir '$mnt' 2>/dev/null; exit 130" INT TERM
-  if [ -b "${loop}p1" ] && mount "${loop}p1" "$mnt" 2>/dev/null; then
-    nkept=$({ ls "$mnt"/EFI/OC/config.plist.pre-*.kept-* 2>/dev/null || true; } | wc -l)
-    if AMFIPASS_ZIP="$zip" AMFIPASS_SHA256="${zip:+$NULLMOTH_AMFIPASS_SHA256}" python3 - "$mnt/EFI/OC" "$action" <<'NULLMOTH_PY'
+function nullmoth_oc_patch() (
+  local vmid="$1" action="$2" zip="${3:-}" rc=1
+  trap oc_cleanup EXIT
+  trap 'exit 130' INT TERM
+  oc_open "$vmid" rw || return 1
+  local nkept
+  nkept=$({ ls "$OC_MNT"/EFI/OC/config.plist.pre-*.kept-* 2>/dev/null || true; } | wc -l)
+    if AMFIPASS_ZIP="$zip" AMFIPASS_SHA256="${zip:+$NULLMOTH_AMFIPASS_SHA256}" python3 -I - "$OC_MNT/EFI/OC" "$action" <<'NULLMOTH_PY'
 """Prepare (or restore) a VM's OpenCore config for the NullMoth NVIDIA driver.
 
 Usage: oc_patch.py <EFI/OC directory> attach|detach|restore
@@ -1709,16 +1764,11 @@ NULLMOTH_PY
 then
       rc=0
     fi
-    [ "$({ ls "$mnt"/EFI/OC/config.plist.pre-*.kept-* 2>/dev/null || true; } | wc -l)" -le "$nkept" ] || GPU_OC_KEPT=$((${GPU_OC_KEPT:-0} + 1))
-    sync
-    umount "$mnt" 2>/dev/null || true
-  fi
-  losetup -d "$loop" 2>/dev/null || true
-  rmdir "$mnt" 2>/dev/null || true
-  trap - INT TERM
-  [ -z "$old_trap" ] || eval "$old_trap"
-  return "$rc"
-}
+  (( rc == 0 )) || return "$rc"
+  [ "$({ ls "$OC_MNT"/EFI/OC/config.plist.pre-*.kept-* 2>/dev/null || true; } | wc -l)" -le "$nkept" ] \
+    || printf '%s\n' "OpenCore backup kept because the guest configuration changed." >&2
+  oc_commit
+)
 
 # Download the pinned AMFIPass zip into $1 and verify its SHA-256. A mismatch
 # is the tamper signal: stop. Prints the zip path.
@@ -2118,7 +2168,14 @@ function nvidia_detach() {
 # scripts/embed_gpu_engines.py refreshes them. Change both sides together.
 GPU_STATE_DIR="${GPU_STATE_DIR:-/var/lib/osx-proxmox-next}"
 GPU_DOCS_ROOT="https://lucid-fabrics.github.io/osx-proxmox-next/docs/guides/"
-GPU_RESUME_CMD='curl -fsSL https://raw.githubusercontent.com/lucid-fabrics/osx-proxmox-next/main/scripts/bash/osx-proxmox-next.sh -o /tmp/osx-proxmox-next.sh && bash /tmp/osx-proxmox-next.sh gpu-setup'
+GPU_REVIEWED_SCRIPT=/path/to/reviewed/osx-proxmox-next.sh
+GPU_RESUME_CMD="bash $GPU_REVIEWED_SCRIPT gpu-setup"
+if [[ -f "${BASH_SOURCE[0]:-}" ]]; then
+  GPU_REVIEWED_SCRIPT=$(realpath -- "${BASH_SOURCE[0]}")
+  GPU_SCRIPT_DIGEST=$(sha256sum < "$GPU_REVIEWED_SCRIPT")
+  printf -v GPU_RESUME_CMD 'test "$(sha256sum < %q)" = %q && bash %q gpu-setup' \
+    "$GPU_REVIEWED_SCRIPT" "$GPU_SCRIPT_DIGEST" "$GPU_REVIEWED_SCRIPT"
+fi
 GPU_HOTPLUG_ARG="-global ICH9-LPC.acpi-pci-hotplug-with-bridge-support=off"
 GPU_AMD_GENERIC_REASON="This AMD GPU has no Apple driver (APUs and cards newer than the RX 6000 series are not supported)."
 GPU_AMD_VEGA20_WARNING="Radeon VII / Pro VII: stopping and starting a VM that holds this card without rebooting the host has corrupted host storage on Proxmox 9 with vendor-reset (vendor-reset issue 112). Reboot the host between VM runs and do not rely on automatic restarts."
@@ -9945,45 +10002,44 @@ GPU_RECORD_PY
 # Same file as rollback.create_snapshot: the VM config before any change.
 function gpu_snapshot() {
   local vmid="$1" dir file cfg
-  dir="${GPU_SNAPSHOT_BASE:-${ORIG_PWD:-$PWD}}/generated/snapshots"
-  mkdir -p "$dir" || return 1
-  file="$dir/vm-${vmid}-$(date -u +%Y%m%dT%H%M%SZ).conf"
-  if cfg=$(qm config "$vmid" 2>/dev/null); then printf '%s' "$cfg" >"$file"; else printf '# No existing VM config captured\n' >"$file"; fi
-  echo "$file"
+  dir=/var/lib/osx-proxmox-next/snapshots
+  if [[ "$EUID" != 0 ]]; then dir="${GPU_SNAPSHOT_BASE:-${ORIG_PWD:-$PWD}}/generated/snapshots"; fi
+  cfg=$(qm config "$vmid" 2>/dev/null) && [[ -n "$cfg" ]] || return 1
+  (umask 077; mkdir -p -- "$dir") || return 1
+  if [[ "$EUID" == 0 ]]; then
+    python3 -I -c '
+from pathlib import Path
+import stat
+import sys
+p = Path(sys.argv[1])
+for a in (*p.parents, p):
+    st = a.lstat()
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
+        sys.exit(1)
+' "$dir" || return 1
+  fi
+  file=$(mktemp "$dir/vm-$vmid-XXXXXXXX.conf") || return 1
+  printf '%s\n' "$cfg" >"$file" || { rm -f -- "$file"; return 1; }
+  printf '%s\n' "$file"
 }
 
 # Mount the VM's ide0 (OpenCore) disk, run the boot-args patcher, unmount.
 # $1 vmid, $2 attach|detach|restore, $3 boot-args (attach only).
-function gpu_oc_boot_args() {
-  local nkept=0 vmid="$1" action="$2" args="${3:-}" vol path loop mnt rc=1 _i old_trap
-  vol=$(qm config "$vmid" 2>/dev/null | sed -n 's/^ide0: \([^,]*\).*/\1/p')
-  [ -n "$vol" ] || { echo "ERROR: no ide0 (OpenCore) disk found"; return 1; }
-  path=$(pve_vol_path "$vol") || return 1
-  loop=$(losetup -fP --show "$path" 2>/dev/null) || return 1
-  for _i in 1 2 3 4 5 6 7 8 9 10; do
-    partprobe "$loop" 2>/dev/null || true
-    [ -b "${loop}p1" ] && break
-    sleep 1
-  done
-  mnt=$(mktemp -d)
-  old_trap=$(trap -p INT TERM)
-  # shellcheck disable=SC2064
-  trap "umount '$mnt' 2>/dev/null; losetup -d '$loop' 2>/dev/null; rmdir '$mnt' 2>/dev/null; exit 130" INT TERM
-  if [ -b "${loop}p1" ] && mount "${loop}p1" "$mnt" 2>/dev/null; then
-    nkept=$({ ls "$mnt"/EFI/OC/config.plist.pre-*.kept-* 2>/dev/null || true; } | wc -l)
-    if GPU_BOOT_ARGS="$args" python3 - "$mnt/EFI/OC" "$action" <<<"$GPU_EMBED_OC_BOOT_ARGS"; then
+function gpu_oc_boot_args() (
+  local vmid="$1" action="$2" args="${3:-}" rc=1
+  trap oc_cleanup EXIT
+  trap 'exit 130' INT TERM
+  oc_open "$vmid" rw || return 1
+  local nkept
+  nkept=$({ ls "$OC_MNT"/EFI/OC/config.plist.pre-*.kept-* 2>/dev/null || true; } | wc -l)
+    if GPU_BOOT_ARGS="$args" python3 -I - "$OC_MNT/EFI/OC" "$action" <<<"$GPU_EMBED_OC_BOOT_ARGS"; then
       rc=0
     fi
-    [ "$({ ls "$mnt"/EFI/OC/config.plist.pre-*.kept-* 2>/dev/null || true; } | wc -l)" -le "$nkept" ] || GPU_OC_KEPT=$((${GPU_OC_KEPT:-0} + 1))
-    sync
-    umount "$mnt" 2>/dev/null || true
-  fi
-  losetup -d "$loop" 2>/dev/null || true
-  rmdir "$mnt" 2>/dev/null || true
-  trap - INT TERM
-  [ -z "$old_trap" ] || eval "$old_trap"
-  return "$rc"
-}
+  (( rc == 0 )) || return "$rc"
+  [ "$({ ls "$OC_MNT"/EFI/OC/config.plist.pre-*.kept-* 2>/dev/null || true; } | wc -l)" -le "$nkept" ] \
+    || printf '%s\n' "OpenCore backup kept because the guest configuration changed." >&2
+  oc_commit
+)
 
 # ── AMD attach and the generic undo ──
 
@@ -10273,40 +10329,25 @@ function igpu_fetch_assets() {
 
 # Mount the VM's ide0 (OpenCore) disk, run the iGPU patcher, unmount.
 # $1 vmid, $2 attach|restore|fadt|stage|unstage|mark. attach needs IGPU_WEX_ZIP and IGPU_AMFI_ZIP.
-function igpu_oc_patch() {
-  local nkept=0 vmid="$1" action="$2" vol path loop mnt rc=1 _i old_trap
-  vol=$(qm config "$vmid" 2>/dev/null | sed -n 's/^ide0: \([^,]*\).*/\1/p')
-  [ -n "$vol" ] || { echo "ERROR: no ide0 (OpenCore) disk found"; return 1; }
-  path=$(pve_vol_path "$vol") || return 1
-  loop=$(losetup -fP --show "$path" 2>/dev/null) || return 1
-  for _i in 1 2 3 4 5 6 7 8 9 10; do
-    partprobe "$loop" 2>/dev/null || true
-    [ -b "${loop}p1" ] && break
-    sleep 1
-  done
-  mnt=$(mktemp -d)
-  old_trap=$(trap -p INT TERM)
-  # shellcheck disable=SC2064
-  trap "umount '$mnt' 2>/dev/null; losetup -d '$loop' 2>/dev/null; rmdir '$mnt' 2>/dev/null; exit 130" INT TERM
-  if [ -b "${loop}p1" ] && mount "${loop}p1" "$mnt" 2>/dev/null; then
-    nkept=$({ ls "$mnt"/EFI/OC/config.plist.pre-*.kept-* 2>/dev/null || true; } | wc -l)
+function igpu_oc_patch() (
+  local vmid="$1" action="$2" rc=1
+  trap oc_cleanup EXIT
+  trap 'exit 130' INT TERM
+  oc_open "$vmid" rw || return 1
+  local nkept
+  nkept=$({ ls "$OC_MNT"/EFI/OC/config.plist.pre-*.kept-* 2>/dev/null || true; } | wc -l)
     if [ "$action" == "attach" ]; then
       IGPU_WEX_ZIP="$IGPU_WEX_ZIP" IGPU_WEX_SHA256="$(gpu_json 'd["whateverxe"]["sha256"]' <<<"$IGPU_ASSETS_JSON")" \
         IGPU_AMFI_ZIP="$IGPU_AMFI_ZIP" IGPU_AMFI_SHA256="$(igpu_pin amfipass 2)" \
-        python3 - "$mnt/EFI/OC" "$action" <<<"$GPU_EMBED_OC_IGPU" && rc=0
+        python3 -I - "$OC_MNT/EFI/OC" "$action" <<<"$GPU_EMBED_OC_IGPU" && rc=0
     else
-      python3 - "$mnt/EFI/OC" "$action" <<<"$GPU_EMBED_OC_IGPU" && rc=0
+      python3 -I - "$OC_MNT/EFI/OC" "$action" <<<"$GPU_EMBED_OC_IGPU" && rc=0
     fi
-    [ "$({ ls "$mnt"/EFI/OC/config.plist.pre-*.kept-* 2>/dev/null || true; } | wc -l)" -le "$nkept" ] || GPU_OC_KEPT=$((${GPU_OC_KEPT:-0} + 1))
-    sync
-    umount "$mnt" 2>/dev/null || true
-  fi
-  losetup -d "$loop" 2>/dev/null || true
-  rmdir "$mnt" 2>/dev/null || true
-  trap - INT TERM
-  [ -z "$old_trap" ] || eval "$old_trap"
-  return "$rc"
-}
+  (( rc == 0 )) || return "$rc"
+  [ "$({ ls "$OC_MNT"/EFI/OC/config.plist.pre-*.kept-* 2>/dev/null || true; } | wc -l)" -le "$nkept" ] \
+    || printf '%s\n' "OpenCore backup kept because the guest configuration changed." >&2
+  oc_commit
+)
 
 # The new-VM conversion: i440fx, recovery on sata1, FadtEnableReset. Mirrors igpu_attach.build_fresh_vm_steps.
 function igpu_convert_fresh() {
@@ -10889,16 +10930,6 @@ function driver_is_stopped() { qm status "$1" 2>/dev/null | grep -q 'status: sto
 function driver_card_on() { qm config "$1" 2>/dev/null | grep -q '^hostpci0:'; }
 function driver_json_str() { python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$1"; }
 
-# Mount the Mac's ide0 (OpenCore) disk, run oc_kext.py with the arguments after $1, unmount. $1 vmid. Whatever the call
-# did (it also refuses on a running Mac), none of this tool's partition maps stays on the Mac's volumes afterwards: a map
-# left on a volume blocks the next rollback or removal.
-function driver_oc_kext() {
-  local rc=0
-  driver_oc_kext_run "$@" || rc=$?
-  driver_release_disks "$1" >/dev/null 2>&1 || true
-  return "$rc"
-}
-
 # The JSON line of a read call (`versions`, `marker`) on the OpenCore disk. A disk that cannot be read gives `{}` (and rc 1), so
 # the parser after the pipe never meets an empty answer and never prints a traceback. $1 vmid, then the arguments of oc_kext.py
 function driver_oc_json() {
@@ -10909,39 +10940,18 @@ function driver_oc_json() {
   printf '%s\n' "$line"
 }
 
-# The call itself. Refuses unless the Mac is stopped (checked here, so no caller can skip it), mounts read only for
-# `versions`, and unmounts whatever ends the subshell (also Ctrl-C and TERM). The loop device exists before anything else
-# touches a device: partprobe only ever runs on it.
-function driver_oc_kext_run() {
-  local vmid="$1" vol path
+# Stage the stopped VM's OpenCore disk and run oc_kext.py with the arguments after $1 (VMID).
+# Version and marker queries use a read-only filesystem.
+function driver_oc_kext() (
+  local vmid="$1" mode=rw
   shift
   gpu_engine_init || return 1
-  driver_is_stopped "$vmid" || { driver_text REFUSE_NOT_STOPPED >&2; return 1; }
-  vol=$(qm config "$vmid" 2>/dev/null | sed -n 's/^ide0: \([^,]*\).*/\1/p')
-  [ -n "$vol" ] || { echo "ERROR: no ide0 (OpenCore) disk found" >&2; return 1; }
-  path=$(pve_vol_path "$vol") || return 1
-  driver_release_disks "$vmid" >/dev/null 2>&1 || true     # a loop device or map an earlier step left on the disk would hide its partition
-  (
-    local loop="" mnt rc _i opt=""
-    mnt=$(mktemp -d)
-    # the trap is set before the loop device exists: whatever ends this subshell frees the mount (lazily when busy), the
-    # loop device and the folder
-    trap '{ umount "$mnt" 2>/dev/null || umount -l "$mnt" 2>/dev/null; }; [ -z "$loop" ] || losetup -d "$loop" 2>/dev/null; rmdir "$mnt" 2>/dev/null' EXIT
-    trap 'exit 130' INT TERM
-    loop=$(losetup -fP --show "$path" 2>/dev/null) || exit 1
-    for _i in 1 2 3 4 5 6 7 8 9 10; do
-      partprobe "$loop" 2>/dev/null || true
-      [ -b "${loop}p1" ] && break
-      sleep 1
-    done
-    case "${1:-}" in versions|marker) opt="-o ro" ;; esac
-    [ -b "${loop}p1" ] && mount $opt "${loop}p1" "$mnt" 2>/dev/null || exit 1
-    python3 -I - "$mnt/EFI/OC" "$@" <<<"$GPU_EMBED_OC_KEXT"
-    rc=$?
-    sync
-    exit "$rc"
-  )
-}
+  case "${1:-}" in versions|marker) mode=ro ;; esac
+  trap oc_cleanup EXIT
+  trap 'exit 130' INT TERM
+  oc_open "$vmid" "$mode" || return 1
+  python3 -I - "$OC_MNT/EFI/OC" "$@" <<<"$GPU_EMBED_OC_KEXT" && oc_commit
+)
 
 # ── the disks of a Mac: loop devices and partition maps are released before a volume is removed or rolled back ──
 
@@ -12249,8 +12259,7 @@ function gpu_record_vmids() {
 # Undo everything: VMs first, then host files. Mirrors Session.undo. $1 = stop the VMs first (yes|no).
 # Nothing to revert (no record, the VM is gone, the attach was refused) counts as done.
 function gpu_undo() {
-  local stop="${1:-no}" vmid ok=yes res rc kept=0 target moved vmids id nothing=no cfgraw
-  GPU_OC_KEPT=0
+  local stop="${1:-no}" vmid ok=yes res rc kept=0 oc_kept=0 target moved vmids id nothing=no cfgraw detach_log
   if [ "$(gpu_state_get 'd.get("gpu") is not None and bool(d["gpu"].get("identity"))')" == "True" ]; then
     target=$(gpu_chosen_target_raw 2>/dev/null) || target=""
     moved=""
@@ -12276,7 +12285,9 @@ function gpu_undo() {
       mv "$(gpu_record_path "$vmid")" "$(gpu_record_path "$vmid").stale-$(date -u +%Y%m%dT%H%M%S)" 2>/dev/null || rm -f "$(gpu_record_path "$vmid")"
       gpu_say "Skipped the record for VM ${vmid}: the VM changed since the card was attached, so nothing was reverted. Check its hostpci0, args and vga by hand."
     else
-      gpu_detach_record "$vmid" no "$stop" || rc=$?
+      detach_log=$(gpu_detach_record "$vmid" no "$stop" 2>&1) || rc=$?
+      [[ -z "$detach_log" ]] || printf '%s\n' "$detach_log"
+      oc_kept=$((oc_kept + $(grep -Fxc 'OpenCore backup kept because the guest configuration changed.' <<<"$detach_log" || true)))
       [ "$rc" == "0" ] && msg_ok "VM ${vmid}: GPU settings restored"
     fi
     if [ "$rc" == "0" ]; then
@@ -12287,7 +12298,7 @@ function gpu_undo() {
   done
   res=$(gpu_host undo </dev/null) || ok=no
   [ -z "$res" ] || kept=$(echo "$res" | gpu_json 'len(d.get("kept", []))')
-  kept=$((kept + GPU_OC_KEPT))
+  kept=$((kept + oc_kept))
   [ -z "$res" ] || echo "$res" | gpu_json '"\n".join([("Removed " if p in d.get("removed", []) else "Restored ") + p for p in d["restored"]] + d.get("kept", []) + d["errors"]) + ("\nRestart this host when it suits you. The boot change stays active until then." if d["reboot_required"] else "")'
   local rj="${res:-}"; [ -n "$rj" ] || rj='{}'
   if [ -z "${vmids// /}" ] && [ "$(echo "$rj" | gpu_json 'bool(d.get("restored") or d.get("kept") or d.get("errors") or d.get("reboot_required"))')" != "True" ]; then
@@ -12969,9 +12980,9 @@ function unattended_install() {
   qm stop "$vmid" >/dev/null 2>&1
   unattended_wait_stopped "$vmid" || {
     msg_error "Unattended: VM did not stop for the recovery-detach step"; return 1; }
-  qm set "$vmid" --delete "$recovery_slot" >/dev/null 2>&1
-  restore_picker_timeout "$vmid" || \
-    msg_info "Unattended: could not restore the picker's auto-boot; run post-install after the install"
+  restore_picker_timeout "$vmid" || {
+    msg_error "Unattended: could not restore the picker's auto-boot; recovery remains attached"; return 1; }
+  qm set "$vmid" --delete "$recovery_slot" >/dev/null 2>&1 || return 1
   qm start "$vmid" >/dev/null 2>&1
   msg_ok "Unattended: recovery detached; continuing hands-off (30-60 min)"
 
@@ -13368,6 +13379,12 @@ if [ "${1:-}" == "gpu-setup" ]; then
   exit "$GPU_RC"
 fi
 
+# Legacy VM provisioning used a recovery image before authentication and
+# could write host-wide KVM settings. Keep maintenance subcommands above;
+# route new installs through the verified Python planner.
+msg_error "New VM installation requires the pinned Python installer. See security/INSTALL.md."
+exit 1
+
 if whiptail --backtitle "OSX Proxmox Next" --title "macOS VM" --yesno "This will create a new macOS VM on Proxmox.\n\nRequirements:\n  - Intel or AMD CPU with VT-x/AMD-V\n  - 64GB+ free disk space\n  - Internet access (downloads ~1GB)\n\nProceed?" 14 58; then
   :
 else
@@ -13705,14 +13722,8 @@ else
     oc_pins_stamp > "$OC_ISO.pins"
     msg_ok "Assembled OpenCore boot image"
   else
-    echo -e "  ${YW}WARN: local assembly failed, falling back to prebuilt ISO${CL}"
-    msg_info "Downloading OpenCore ISO"
-    if ! curl -fSL --retry 3 -o "$OC_ISO.part" "$OC_URL" || ! mv "$OC_ISO.part" "$OC_ISO"; then
-      msg_error "Failed to download OpenCore ISO from $OC_URL"
-      rm -f "$OC_ISO" "$OC_ISO.part"
-      exit 1
-    fi
-    msg_ok "Downloaded OpenCore ISO"
+    msg_error "Local OpenCore assembly failed; no unverified fallback is allowed"
+    exit 1
   fi
 fi
 
@@ -14004,7 +14015,7 @@ if [ "${UNATTENDED_DONE:-no}" != "yes" ]; then
   echo -e "  3. Use Disk Utility to erase the VirtIO disk as APFS"
   echo -e "  4. Run 'Reinstall macOS' from the recovery menu"
   echo -e "  5. When the installer reboots the first time, stop the VM and run:"
-  echo -e "     curl -fsSL https://raw.githubusercontent.com/lucid-fabrics/osx-proxmox-next/main/scripts/bash/osx-proxmox-next.sh -o /tmp/osx-proxmox-next.sh && bash /tmp/osx-proxmox-next.sh post-install ${VMID}"
+  printf '     bash %q post-install %s\n' "$GPU_REVIEWED_SCRIPT" "$VMID"
   echo -e "     It detaches recovery and makes the picker auto-boot again."
 fi
 echo -e ""

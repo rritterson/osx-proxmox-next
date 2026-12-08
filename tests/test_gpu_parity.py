@@ -109,8 +109,8 @@ def test_constants_match():
     assert re.search(r'^GPU_PRE_TURING_REASON="(.*)"$', BLOCK, re.M).group(1) == gpu_setup._PRE_TURING
     assert re.search(r'^GPU_LAPTOP_NVIDIA_REASON="(.*)"$', BLOCK, re.M).group(1) == gpu_setup._LAPTOP_NVIDIA
     assert re.search(r"^GPU_DOCS_ROOT=\"(.*)\"$", BLOCK, re.M).group(1) == gpu_setup.DOCS_ROOT
-    resume = re.search(r"^GPU_RESUME_CMD='(.*)'$", BLOCK, re.M).group(1)
-    assert resume.endswith("bash /tmp/osx-proxmox-next.sh gpu-setup") and "lucid-fabrics/osx-proxmox-next" in resume
+    resume = next(line for line in BLOCK.splitlines() if "printf -v GPU_RESUME_CMD " in line)
+    assert "sha256sum" in resume and "bash %q gpu-setup" in resume
     assert host_setup.STEPS == tuple(re.search(r"steps = \[(.*?)\]", BLOCK).group(1).replace('"', "").split(", "))
 
 
@@ -265,10 +265,12 @@ def test_snapshot_matches_the_pythons(bash, tmp_path):
     qm = bash.stub_bin / "qm"
     qm.write_text("#!/bin/sh\n[ \"$2\" = 100 ] && printf 'name: x\\nargs: -cpu host'\n[ \"$2\" = 100 ]\n")
     qm.chmod(0o755)
-    out = bash('f=$(gpu_snapshot 100); cat "$f"; echo; echo "$f"; g=$(gpu_snapshot 7); cat "$g"', env={"GPU_SNAPSHOT_BASE": str(tmp_path / "base")}).stdout
+    env = {"GPU_SNAPSHOT_BASE": str(tmp_path / "base")}
+    out = bash('f=$(gpu_snapshot 100); cat "$f"; echo "$f"', env=env).stdout
     assert out.startswith("name: x\nargs: -cpu host\n")
-    assert re.search(r"/generated/snapshots/vm-100-\d{8}T\d{6}Z\.conf", out)
-    assert out.rstrip().endswith("# No existing VM config captured")
+    saved = Path(out.splitlines()[-1])
+    assert saved.name.startswith("vm-100-") and saved.stat().st_mode & 0o777 == 0o600
+    assert bash("gpu_snapshot 7", env=env, expect=1).stdout == ""
 
 
 # ── a scripted qm ────────────────────────────────────────────────────

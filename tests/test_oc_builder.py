@@ -21,7 +21,7 @@ from pathlib import Path
 import pytest
 
 import osx_proxmox_next.oc_builder as ocb
-from osx_proxmox_next.downloader import RESTRICTEVENTS_VERSION, DownloadError
+from osx_proxmox_next.downloader import DownloadError
 from osx_proxmox_next.infrastructure import CommandResult
 from osx_proxmox_next.oc_builder import (
     OC_COMPONENTS,
@@ -37,7 +37,6 @@ from osx_proxmox_next.oc_builder import (
     _sha256,
     assemble_efi_tree,
     build_opencore_iso,
-    ensure_opencore_iso,
 )
 
 REPO = Path(__file__).resolve().parent.parent
@@ -76,13 +75,6 @@ def test_component_pins_are_well_formed() -> None:
         assert comp.url.startswith("https://github.com/acidanthera/"), name
         assert comp.filename.endswith((".zip", ".tar.gz")), name
         assert comp.version, name
-
-
-def test_restrictevents_pin_matches_downloader() -> None:
-    """downloader.py keeps its own RestrictEvents constants for the legacy
-    inject path; the two pins must stay the same version."""
-    assert OC_COMPONENTS["RestrictEvents"].version == RESTRICTEVENTS_VERSION
-    assert RESTRICTEVENTS_VERSION in OC_COMPONENTS["RestrictEvents"].url
 
 
 def test_ocbinarydata_is_commit_pinned() -> None:
@@ -201,6 +193,24 @@ def test_fetch_component_cache_hit_skips_download(tmp_path: Path) -> None:
     assert got == src  # never touched the (invalid) URL
 
 
+@pytest.fixture(autouse=True)
+def _local_artifacts(monkeypatch):
+    original = ocb._download_file
+
+    def download(url, target, on_progress, phase):
+        if url.startswith("file://"):
+            from urllib.parse import unquote
+            target.write_bytes(Path(unquote(url[7:])).read_bytes())
+            if on_progress:
+                from osx_proxmox_next.downloader import DownloadProgress
+                size = target.stat().st_size
+                on_progress(DownloadProgress(size, size, phase))
+            return
+        return original(url, target, on_progress, phase)
+
+    monkeypatch.setattr(ocb, "_download_file", download)
+
+
 def test_fetch_component_downloads_and_verifies(tmp_path: Path) -> None:
     upstream = tmp_path / "up" / "good.zip"
     upstream.parent.mkdir()
@@ -211,7 +221,7 @@ def test_fetch_component_downloads_and_verifies(tmp_path: Path) -> None:
     assert got.read_bytes() == b"good bytes"
 
 
-def test_fetch_component_redownloads_corrupt_cache(tmp_path: Path) -> None:
+def test_fetch_component_rejects_corrupt_cache(tmp_path: Path) -> None:
     upstream = tmp_path / "up" / "good.zip"
     upstream.parent.mkdir()
     upstream.write_bytes(b"good bytes")
@@ -219,8 +229,9 @@ def test_fetch_component_redownloads_corrupt_cache(tmp_path: Path) -> None:
     cache.mkdir()
     stale = cache / "good.zip"
     stale.write_bytes(b"corrupted")
-    got = _fetch_component("Test", _component_for(upstream), cache)
-    assert got.read_bytes() == b"good bytes"
+    with pytest.raises(DownloadError, match="cached artifact integrity mismatch"):
+        _fetch_component("Test", _component_for(upstream), cache)
+    assert stale.read_bytes() == b"corrupted"
 
 
 def test_fetch_component_hash_mismatch_raises_and_cleans(tmp_path: Path) -> None:
@@ -394,7 +405,7 @@ def test_assemble_efi_tree_layout(fake_components: Path) -> None:
 def test_iso_build_script_contents(tmp_path: Path) -> None:
     script = _iso_build_script(tmp_path / "tree", tmp_path / "oc.iso.part")
     for needle in ("truncate -s 128M", "sgdisk -Z", "-t 1:EF00", "mkfs.fat -F 32",
-                   "losetup -fP", "trap", "cp -r", "umount", "losetup -j"):
+                   "losetup -fP", "trap", "cp -r", "umount", "nodev,nosuid,noexec"):
         assert needle in script, needle
     # FAT has no owners: -a fails on a root-squashed NFS tree (owned by nobody).
     assert "cp -a" not in script
@@ -442,39 +453,23 @@ def test_build_opencore_iso_failure_raises_and_cleans(fake_components: Path,
     assert not list(dest.glob(".oc-build-*"))
 
 
-def test_ensure_opencore_iso_cache_hit(tmp_path: Path, monkeypatch) -> None:
+def test_ensure_opencore_iso_cache_hit(fake_components, monkeypatch):
+    _patch_adapter(monkeypatch, _FakeAdapter(ok=True))
+    dest = fake_components / "iso"
+    iso = build_opencore_iso(dest)
+    assert ocb.ensure_opencore_iso("tahoe", dest) == iso
+    iso.write_bytes(b"tampered")
+    with pytest.raises(ocb.ChecksumError, match="quarantine"):
+        ocb.ensure_opencore_iso("tahoe", dest)
+
+
+@pytest.mark.parametrize("content", [b"", b"unverified"])
+def test_ensure_opencore_iso_refuses_unverified_cache(tmp_path, content):
     iso = tmp_path / "opencore-osx-proxmox-vm.iso"
-    iso.write_bytes(b"cached")
+    iso.write_bytes(content)
     ocb.stamp_path(iso).write_text(ocb.pins_stamp())
-    monkeypatch.setattr(ocb, "build_opencore_iso",
-                        lambda *a, **k: pytest.fail("must not rebuild on cache hit"))
-    assert ensure_opencore_iso("sequoia", tmp_path) == iso
-
-
-@pytest.mark.parametrize("stamp", [None, "0" * 64 + "\n"])
-def test_ensure_opencore_iso_rebuilds_unstamped_or_stale_cache(tmp_path: Path, monkeypatch,
-                                                              stamp: str | None) -> None:
-    """A prebuilt fallback (no stamp) or an image from older pins is never reused as is."""
-    iso = tmp_path / "opencore-osx-proxmox-vm.iso"
-    iso.write_bytes(b"prebuilt")
-    if stamp is not None:
-        ocb.stamp_path(iso).write_text(stamp)
-    built = []
-    monkeypatch.setattr(ocb, "build_opencore_iso",
-                        lambda dest, on_progress=None: built.append(dest) or iso)
-    assert ensure_opencore_iso("sequoia", tmp_path) == iso
-    assert built == [tmp_path]
-
-
-def test_ensure_opencore_iso_rebuilds_empty_cache(tmp_path: Path, monkeypatch) -> None:
-    iso = tmp_path / "opencore-osx-proxmox-vm.iso"
-    iso.write_bytes(b"")
-    ocb.stamp_path(iso).write_text(ocb.pins_stamp())
-    built = []
-    monkeypatch.setattr(ocb, "build_opencore_iso",
-                        lambda dest, on_progress=None: built.append(dest) or iso)
-    ensure_opencore_iso("sequoia", tmp_path)
-    assert built == [tmp_path]
+    with pytest.raises(ocb.ChecksumError, match="quarantine"):
+        ocb.ensure_opencore_iso("tahoe", tmp_path)
 
 
 def test_pins_stamp_is_sorted_shas() -> None:
@@ -489,56 +484,14 @@ def test_build_opencore_iso_writes_stamp(fake_components: Path, monkeypatch) -> 
     assert ocb.stamp_path(iso).read_text() == ocb.pins_stamp()
 
 
-def test_ensure_opencore_iso_force_rebuilds(tmp_path: Path, monkeypatch) -> None:
-    iso = tmp_path / "opencore-osx-proxmox-vm.iso"
-    iso.write_bytes(b"cached")
-    built = []
-    monkeypatch.setattr(ocb, "build_opencore_iso",
-                        lambda dest, on_progress=None: built.append(dest) or iso)
-    assert ensure_opencore_iso("sequoia", tmp_path, force=True) == iso
-    assert built == [tmp_path]
+def test_ensure_opencore_iso_failure_does_not_download_prebuilt(tmp_path, monkeypatch):
+    def fail(*args, **kwargs):
+        raise DownloadError("local build failed")
 
-
-def test_ensure_opencore_iso_falls_back_to_prebuilt(tmp_path: Path, monkeypatch) -> None:
-    def boom(dest, on_progress=None):
-        raise DownloadError("upstream offline")
-
-    fallback_iso = tmp_path / "opencore-osx-proxmox-vm.iso"
-    calls = []
-
-    def fake_download(macos, dest_dir, on_progress=None, force=False):
-        calls.append((macos, force))
-        fallback_iso.write_bytes(b"prebuilt")
-        return fallback_iso
-
-    monkeypatch.setattr(ocb, "build_opencore_iso", boom)
-    monkeypatch.setattr(ocb, "download_opencore", fake_download)
-    got = ensure_opencore_iso("sequoia", tmp_path)
-    assert got == fallback_iso
-    assert calls == [("sequoia", False)]
-
-
-def test_fallback_drops_stale_stamp(tmp_path: Path, monkeypatch) -> None:
-    """The prebuilt image must never inherit a stamp, or the next run would reuse it."""
-    iso = tmp_path / "opencore-osx-proxmox-vm.iso"
-    ocb.stamp_path(iso).write_text("0" * 64 + "\n")
-
-    def boom(dest, on_progress=None):
-        raise DownloadError("upstream offline")
-
-    def fake_download(macos, dest_dir, on_progress=None, force=False):
-        iso.write_bytes(b"prebuilt")
-        return iso
-
-    monkeypatch.setattr(ocb, "build_opencore_iso", boom)
-    monkeypatch.setattr(ocb, "download_opencore", fake_download)
-    assert ensure_opencore_iso("sequoia", tmp_path) == iso
-    assert not ocb.stamp_path(iso).exists()
-
-
-# ---------------------------------------------------------------------------
-# Bash installer parity (the Python/bash parity rule)
-# ---------------------------------------------------------------------------
+    monkeypatch.setattr(ocb, "build_opencore_iso", fail)
+    with pytest.raises(DownloadError, match="local build failed"):
+        ocb.ensure_opencore_iso("tahoe", tmp_path)
+    assert list(tmp_path.iterdir()) == []
 
 
 @pytest.fixture(scope="module")
@@ -612,27 +565,11 @@ def test_bash_kext_prefixes_match_python(bash_text: str) -> None:
         assert f'"{prefix}", {strip}' in bash_text, prefix
 
 
-def test_bash_falls_back_to_prebuilt_iso(bash_text: str) -> None:
-    assert "assemble_opencore_iso" in bash_text
-    assert 'OC_URL="https://github.com/lucid-fabrics/osx-proxmox-next/releases/download/assets/opencore-osx-proxmox-vm.iso"' in bash_text
-    fallback = bash_text.index("falling back to prebuilt ISO")
-    assert bash_text.index("assemble_opencore_iso \"$OC_ISO\"") < fallback
-
-
-def test_ensure_opencore_iso_checksum_mismatch_never_falls_back(tmp_path: Path,
-                                                                monkeypatch) -> None:
-    """A hash mismatch is the tamper signal: it must abort, not silently
-    downgrade to the unpinned prebuilt ISO."""
-    from osx_proxmox_next.oc_builder import ChecksumError
-
-    def tampered(dest, on_progress=None):
-        raise ChecksumError("Lilu checksum mismatch")
-
-    monkeypatch.setattr(ocb, "build_opencore_iso", tampered)
-    monkeypatch.setattr(ocb, "download_opencore",
-                        lambda *a, **k: pytest.fail("fell back on checksum mismatch"))
-    with pytest.raises(ChecksumError):
-        ensure_opencore_iso("sequoia", tmp_path)
+def test_bash_creation_is_blocked_before_host_changes(bash_text):
+    gate = bash_text.index('msg_error "New VM installation requires the pinned Python installer')
+    assert bash_text.index('if whiptail --backtitle "OSX Proxmox Next" --title "macOS VM"') > gate
+    assert bash_text.index("check_dependencies\nensure_ignore_msrs\nstart_script", gate) > gate
+    assert "falling back to prebuilt ISO" not in bash_text
 
 
 def test_assemble_progress_is_monotonic_across_components(fake_components: Path,

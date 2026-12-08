@@ -40,14 +40,8 @@ def _noop_progress(phase: str, pct: int) -> None:
 
 
 @pytest.fixture(autouse=True)
-def _stub_restrictevents(monkeypatch):
-    """Keep the best-effort RestrictEvents fetch off the network in tests."""
-    calls: list[Path] = []
-    monkeypatch.setattr(
-        "osx_proxmox_next.services.download_service.ensure_restrictevents",
-        lambda dest_dir: calls.append(dest_dir) or None,
-    )
-    return calls
+def _mock_host_cache(monkeypatch):
+    monkeypatch.setattr("osx_proxmox_next.services.download_service.trusted_directory", lambda _: None)
 
 
 # ---------------------------------------------------------------------------
@@ -60,9 +54,6 @@ def test_run_download_worker_empty_missing_returns_no_errors(monkeypatch) -> Non
     assert errors == []
 
 
-def test_run_download_worker_always_fetches_restrictevents(_stub_restrictevents) -> None:
-    run_download_worker(_make_config(), [], _noop_progress)
-    assert _stub_restrictevents == [Path("/tmp/iso")]
 
 
 def test_run_download_worker_opencore_calls_ensure_opencore_iso(monkeypatch) -> None:

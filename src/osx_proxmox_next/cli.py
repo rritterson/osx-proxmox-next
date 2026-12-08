@@ -11,25 +11,26 @@ from . import __version__
 from .defaults import DEFAULT_ISO_DIR, detect_cpu_info
 from .diagnostics import export_log_bundle, recovery_guide
 from .doctor import run_doctor, Severity
-from .domain import MIN_VMID, MAX_VMID, SUPPORTED_MACOS, VmConfig, EditChanges, validate_edit_changes
+from .domain import MIN_VMID, MAX_VMID, SUPPORTED_MACOS, VmConfig, EditChanges, validate_config, validate_edit_changes
 from .downloader import (
     DownloadError,
     DownloadProgress,
-    download_opencore,
     download_recovery,
-    download_restrictevents,
+    import_recovery,
 )
 from .executor import apply_plan
 from .planner import build_plan, build_destroy_plan, build_edit_plan, build_clone_plan, build_post_install_plan, POST_INSTALL_BOOT_ORDER
 from .services import fetch_vm_info, get_proxmox_adapter
 from .script_renderer import render_script
-from .preflight import run_preflight, has_missing_build_deps, install_missing_packages
-from .rollback import create_snapshot, rollback_hints
+from .preflight import run_preflight
+from .rollback import SnapshotError, create_snapshot
+from .install_guard import trusted_directory
+from .oc_builder import component_manifest, ensure_opencore_iso as download_opencore
 from .support import SUPPORT_LINE, SUPPORT_LINES_POST_INSTALL
 from .cli_common import (
     auto_download_missing as _auto_download_missing,  # noqa: F401 (kept importable from cli)
     config_from_args as _config_from_args,
-    validate_and_fetch_assets as _validate_and_fetch_assets,
+    validate_and_fetch_assets as _validate_and_fetch_assets,  # noqa: F401
 )
 from . import arm64_cli, driver_cli, gpu_attach, gpu_setup_cli, igpu_cli, nullmoth, nullmoth_cli
 
@@ -49,12 +50,13 @@ def _cli_progress(p: DownloadProgress) -> None:
 
 def _build_common_parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--profile", choices=("standard", "headless-ci"), default="standard")
     common.add_argument("--vmid", type=int, required=True)
     common.add_argument("--name", type=str, required=True)
-    common.add_argument("--macos", type=str, required=True)
-    common.add_argument("--cores", type=int, required=True)
-    common.add_argument("--memory", type=int, required=True)
-    common.add_argument("--disk", type=int, required=True)
+    common.add_argument("--macos", type=str)
+    common.add_argument("--cores", type=int)
+    common.add_argument("--memory", type=int)
+    common.add_argument("--disk", type=int)
     common.add_argument("--bridge", type=str, required=True)
     common.add_argument("--vlan", type=int, default=0,
                         help="Optional VLAN tag for net0 (1-4094; 0/omitted = untagged)")
@@ -152,8 +154,10 @@ def _add_download_subparser(sub: argparse._SubParsersAction) -> None:
     dl.add_argument("--dest", type=str, default=DEFAULT_ISO_DIR, help="Destination directory")
     dl.add_argument("--opencore-only", action="store_true", help="Only download OpenCore ISO")
     dl.add_argument("--recovery-only", action="store_true", help="Only download recovery image")
+    dl.add_argument("--recovery-dmg", type=Path, help="Stage a local Apple DMG instead of downloading")
+    dl.add_argument("--recovery-chunklist", type=Path, help="Signed Apple chunklist for the local DMG")
     dl.add_argument("--force", action="store_true",
-                    help="Ignore cached OpenCore ISO and re-download the newest one")
+                    help="Require a fresh OpenCore build after quarantining any existing cache")
 
 
 def _add_vm_subparsers(sub: argparse._SubParsersAction, common: argparse.ArgumentParser) -> None:
@@ -237,18 +241,27 @@ def _handle_script_command(args: argparse.Namespace, config: VmConfig, steps: li
     """Write the plan as a shell script if --script-out is set."""
     if args.script_out:
         out = Path(args.script_out)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(render_script(config, steps), encoding="utf-8")
+        with out.open("x", encoding="utf-8") as handle:
+            handle.write(render_script(config, steps))
         print(f"Script written: {out}")
 
 
 def _handle_apply_command(args: argparse.Namespace, config: VmConfig, steps: list) -> int:
     """Execute the plan and report apply result."""
-    snapshot = create_snapshot(config.vmid)
-    result = apply_plan(steps, execute=bool(args.execute))
+    if not args.execute:
+        _print_install_preview(config, steps)
+        return 0
+    try:
+        result = apply_plan(steps, execute=True, install_audit=True)
+    except (OSError, ValueError) as exc:
+        print(f"Install refused: {exc}")
+        return 4
     if result.ok:
         print(f"Apply OK. Log: {result.log_path}")
         print()
+        if config.profile == "headless-ci":
+            print("VM is stopped and its NIC is disconnected. Verify the isolated network before enabling the link and starting.")
+            return 0
         print("The VM waits at the OpenCore boot picker: open its console and press")
         print("Enter on the macOS entry to boot recovery. It never boots on its own.")
         print()
@@ -262,22 +275,34 @@ def _handle_apply_command(args: argparse.Namespace, config: VmConfig, steps: lis
         return 0
 
     print(f"Apply FAILED. Log: {result.log_path}")
-    for hint in rollback_hints(snapshot):
-        print(f"ROLLBACK: {hint}")
+    print("Review completed steps and confirm VM ownership before following security/INSTALL.md rollback.")
     return 4
+
+
+def _print_install_preview(config: VmConfig, steps: list) -> None:
+    print(f"VM {config.vmid}: {config.macos}, {config.cores} cores, {config.memory_mb} MiB RAM, "
+          f"{config.disk_gb} GiB system disk on {config.storage}")
+    print(f"Network: {config.bridge}, VLAN {config.vlan or 'untagged'}, profile {config.profile}")
+    print("Packages installed by apply: none. Required tools: dmg2img gdisk parted dosfstools util-linux.")
+    print("Host settings: no changes. Inspect live ignore_msrs separately; approve any change independently.")
+    if config.profile == "headless-ci":
+        print("Startup: VM remains stopped with its NIC disconnected pending network verification.")
+    print("Assets staged separately: Apple recovery DMG/chunklist, authenticated with Apple EFI ROM key 1.")
+    for component in component_manifest():
+        print(f"  {component['name']} {component['version']} {component['sha256']} {component['url']}")
+    print("Apply writes a private audit log in the asset directory and creates the listed VM disks and temporary files.")
+    for i, step in enumerate(steps, start=1):
+        print(f"{i:02d}. {step.title}\n    {step.command}")
 
 
 def _dispatch_simple_commands(args: argparse.Namespace) -> int | None:
     """Handle commands that don't need VM config. Returns exit code or None to continue."""
     if args.cmd == "preflight":
         checks = run_preflight()
-        if has_missing_build_deps(checks):
-            ok, pkgs = install_missing_packages(on_output=lambda msg: print(f"  -> {msg}"))
-            if ok and pkgs:
-                checks = run_preflight()
         for check in checks:
-            print(f"{'OK' if check.ok else 'FAIL'} {check.name}: {check.details}")
-        return 0
+            result = "OK" if check.ok else "FAIL" if check.required else "WARN"
+            print(f"{result} {check.name}: {check.details}")
+        return 0 if all(check.ok or not check.required for check in checks) else 4
     if args.cmd == "bundle":
         print(export_log_bundle())
         return 0
@@ -421,20 +446,30 @@ def run_cli(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    rc = _dispatch_simple_commands(args)
+    try:
+        rc = _dispatch_simple_commands(args)
+    except SnapshotError as exc:
+        print(f"Operation refused: {exc}")
+        return 4
     if rc is not None:
         return rc
 
     config = _config_from_args(args)
-    rc = _validate_and_fetch_assets(args, config)
-    if rc is not None:
-        return rc
+    issues = validate_config(config)
+    if issues:
+        for issue in issues:
+            print(f"ERROR: {issue}")
+        return 2
 
     _print_cpu_info(args, config)
     steps = build_plan(config)
 
     if args.cmd == "plan":
-        rc = _handle_list_command(args, config, steps)
+        if getattr(args, "json", False):
+            rc = _handle_list_command(args, config, steps)
+        else:
+            _print_install_preview(config, steps)
+            rc = 0
         _handle_script_command(args, config, steps)
         return rc
 
@@ -498,8 +533,18 @@ def _run_uninstall(args: argparse.Namespace) -> int:
 
 def _run_download(args: argparse.Namespace) -> int:
     macos = args.macos
+    dmg = getattr(args, "recovery_dmg", None)
+    chunks = getattr(args, "recovery_chunklist", None)
+    if bool(dmg) != bool(chunks) or (dmg and args.opencore_only):
+        print("ERROR: Provide both --recovery-dmg and --recovery-chunklist to import recovery.")
+        return 2
     dest_dir = Path(args.dest)
-    dest_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        # The administrator creates the cache and approves its location separately.
+        trusted_directory(dest_dir)
+    except (OSError, ValueError) as exc:
+        print(f"ERROR: {exc}. Create an absolute, private asset directory first.")
+        return 5
     ok = True
 
     if not args.recovery_only:
@@ -511,19 +556,13 @@ def _run_download(args: argparse.Namespace) -> int:
         except DownloadError as exc:
             print(f"\nOpenCore download failed: {exc}")
             ok = False
-        try:
-            path = download_restrictevents(dest_dir, on_progress=_cli_progress,
-                                           force=getattr(args, "force", False))
-            print(f"\nDownloaded: {path}")
-        except DownloadError as exc:
-            print(f"\nRestrictEvents download failed (memory warning fix skipped): {exc}")
-
     if not args.opencore_only:
         print(f"Downloading recovery image for {macos}...")
         try:
-            path = download_recovery(macos, dest_dir, on_progress=_cli_progress)
+            path = (import_recovery(macos, dest_dir, dmg, chunks) if dmg
+                    else download_recovery(macos, dest_dir, on_progress=_cli_progress))
             print(f"\nDownloaded: {path}")
-        except DownloadError as exc:
+        except (DownloadError, OSError) as exc:
             print(f"\nRecovery download failed: {exc}")
             ok = False
 

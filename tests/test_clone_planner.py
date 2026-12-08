@@ -60,8 +60,8 @@ def test_parse_net0_no_net0_line():
 
 def test_build_clone_plan_step_count_with_apple_services():
     steps = build_clone_plan(900, 901, apple_services=True)
-    # clone + smbios + vmgenid + mac = 4 steps
-    assert len(steps) == 4
+    assert len(steps) == 3
+    assert not any("--net0" in step.argv for step in steps)
 
 
 def test_build_clone_plan_step_count_without_apple_services():
@@ -133,17 +133,18 @@ def test_build_clone_plan_no_vmgenid_step_without_apple_services():
 
 
 def test_build_clone_plan_mac_step_targets_dst():
-    steps = build_clone_plan(900, 901, apple_services=True)
+    steps = build_clone_plan(900, 901, current_net0="net0: virtio=AA:BB:CC:DD:EE:FF,bridge=vmbr5")
     mac_step = next(s for s in steps if "--net0" in s.argv)
     assert "901" in mac_step.argv
 
 
-def test_build_clone_plan_mac_step_preserves_bridge_from_source():
-    config_raw = "net0: vmxnet3=AA:BB:CC:DD:EE:FF,bridge=vmbr5,firewall=0\n"
+def test_build_clone_plan_mac_step_preserves_source_nic_policy():
+    policy = "bridge=vmbr5,firewall=1,tag=87,link_down=1,mtu=1400,rate=12,trunks=45;76,queues=2"
+    config_raw = f"cores: 4\nnet0: vmxnet3=AA:BB:CC:DD:EE:FF,{policy}\n"
     steps = build_clone_plan(900, 901, apple_services=True, current_net0=config_raw)
     mac_step = next(s for s in steps if "--net0" in s.argv)
     net0_val = mac_step.argv[-1]
-    assert "vmbr5" in net0_val
+    assert net0_val.partition(",")[2] == policy
 
 
 def test_build_clone_plan_mac_step_generates_fresh_mac():
@@ -153,8 +154,7 @@ def test_build_clone_plan_mac_step_generates_fresh_mac():
     net0_val = mac_step.argv[-1]
     # Old MAC must not appear
     assert "AA:BB:CC:DD:EE:FF" not in net0_val
-    # A new MAC in macaddr= form must be present
-    assert "macaddr=" in net0_val
+    assert re.match(r"vmxnet3=(?:[0-9A-F]{2}:){5}[0-9A-F]{2},", net0_val)
 
 
 def test_build_clone_plan_mac_step_preserves_net_model():

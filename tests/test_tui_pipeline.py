@@ -154,7 +154,7 @@ def test_a_failed_rehearsal_changes_nothing_on_the_host():
     assert pipe.failed == "rehearse" and "The rehearsal failed" in pipe.failure and not lived
 
 
-def test_a_failed_create_shows_the_rollback_hints_and_retry_removes_the_half_built_vm():
+def test_a_failed_create_shows_the_rollback_hints_and_retry_refuses_existing_vm():
     snapshot = RollbackSnapshot(105, Path("/tmp/snap"))
     state = {"exists": False, "fail": True}
     destroyed = []
@@ -171,7 +171,7 @@ def test_a_failed_create_shows_the_rollback_hints_and_retry_removes_the_half_bui
     assert pipe.live_log == Path("/tmp/x.log")
     state["fail"] = False
     pipe.run("create")
-    assert destroyed == [(105, True)] and pipe.done and pipe.failed == ""
+    assert not destroyed and not pipe.done and pipe.failed == "create"
 
 
 def test_an_existing_vm_id_is_never_touched():
