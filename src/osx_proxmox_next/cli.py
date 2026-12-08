@@ -15,7 +15,6 @@ from .domain import MIN_VMID, MAX_VMID, SUPPORTED_MACOS, VmConfig, EditChanges, 
 from .downloader import (
     DownloadError,
     DownloadProgress,
-    download_opencore,
     download_recovery,
     import_recovery,
 )
@@ -26,7 +25,7 @@ from .script_renderer import render_script
 from .preflight import run_preflight
 from .rollback import create_snapshot
 from .install_guard import trusted_directory
-from .oc_builder import component_manifest
+from .oc_builder import component_manifest, ensure_opencore_iso as download_opencore
 from .support import SUPPORT_LINE, SUPPORT_LINES_POST_INSTALL
 from .cli_common import (
     auto_download_missing as _auto_download_missing,  # noqa: F401 (kept importable from cli)

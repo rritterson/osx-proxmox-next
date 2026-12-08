@@ -1,8 +1,5 @@
 from __future__ import annotations
 
-import io
-import json
-import urllib.error
 from unittest.mock import MagicMock
 
 import pytest
@@ -14,8 +11,6 @@ from osx_proxmox_next.downloader import (
     download_recovery,
     _download_file,
     _download_file_with_token,
-    _fetch_github_releases,
-    _find_release_asset,
     _get_recovery_session,
     _get_recovery_image_info,
 )
@@ -130,107 +125,6 @@ class TestDownloadFile:
         assert progress_calls[0].phase == "recovery"
         assert progress_calls[1].downloaded == 1500
         assert progress_calls[1].total == total
-
-
-class TestFetchGithubReleases:
-    def test_tag_success(self, monkeypatch):
-        release = {"tag_name": "v0.3.0", "assets": []}
-        data = json.dumps(release).encode()
-
-        def fake_urlopen(req, timeout=None, **kwargs):
-            return _make_response(data)
-
-        monkeypatch.setattr(dl_module.urllib.request, "urlopen", fake_urlopen)
-
-        result = _fetch_github_releases("0.3.0")
-        assert any(r["tag_name"] == "v0.3.0" for r in result)
-
-    def test_all_fail(self, monkeypatch):
-        def fail(req, timeout=None, **kwargs):
-            raise urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, io.BytesIO(b""))
-
-        monkeypatch.setattr(dl_module.urllib.request, "urlopen", fail)
-
-        with pytest.raises(DownloadError, match="Could not fetch any GitHub release"):
-            _fetch_github_releases("99.0.0")
-
-    def test_fallback_to_assets_tag(self, monkeypatch):
-        """When version tag and latest both fail, falls back to 'assets' tag."""
-        assets_release = {"tag_name": "assets", "assets": [
-            {"name": "opencore-osx-proxmox-vm.iso", "browser_download_url": "https://oscdn.apple.com/oc.iso"}
-        ]}
-        call_count = [0]
-
-        def fake_urlopen(req, timeout=None, **kwargs):
-            call_count[0] += 1
-            if call_count[0] <= 2:
-                raise urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, io.BytesIO(b""))
-            return _make_response(json.dumps(assets_release).encode())
-
-        monkeypatch.setattr(dl_module.urllib.request, "urlopen", fake_urlopen)
-
-        result = _fetch_github_releases("99.0.0")
-        assert len(result) == 1
-        assert result[0]["tag_name"] == "assets"
-
-    def test_deduplicates_tags(self, monkeypatch):
-        """Same tag from version and latest endpoints is not duplicated."""
-        release = {"tag_name": "v0.3.0", "assets": []}
-        data = json.dumps(release).encode()
-
-        def fake_urlopen(req, timeout=None, **kwargs):
-            return _make_response(data)
-
-        monkeypatch.setattr(dl_module.urllib.request, "urlopen", fake_urlopen)
-
-        result = _fetch_github_releases("0.3.0")
-        tags = [r["tag_name"] for r in result]
-        assert tags.count("v0.3.0") == 1
-
-
-class TestFindReleaseAsset:
-    def test_found(self):
-        release = {
-            "tag_name": "v0.3.0",
-            "assets": [
-                {"name": "opencore-sequoia.iso", "browser_download_url": "https://dl.example.com/oc.iso"},
-            ],
-        }
-        url = _find_release_asset(release, "opencore-sequoia.iso")
-        assert url == "https://dl.example.com/oc.iso"
-
-    def test_not_found_required(self):
-        release = {"tag_name": "v0.3.0", "assets": []}
-        with pytest.raises(DownloadError, match="not found in release"):
-            _find_release_asset(release, "opencore-sequoia.iso", required=True)
-
-    def test_not_found_optional(self):
-        release = {"tag_name": "v0.3.0", "assets": []}
-        result = _find_release_asset(release, "opencore-sequoia.iso", required=False)
-        assert result == ""
-
-    def test_empty_url(self):
-        release = {
-            "tag_name": "v0.3.0",
-            "assets": [
-                {"name": "opencore-sequoia.iso", "browser_download_url": ""},
-            ],
-        }
-        with pytest.raises(DownloadError, match="not found in release"):
-            _find_release_asset(release, "opencore-sequoia.iso")
-
-
-class TestHttpGetJson:
-    def test_network_error_propagates(self, monkeypatch):
-        from osx_proxmox_next.downloader import _http_get_json
-
-        def fail(req, timeout=None, **kwargs):
-            raise ConnectionError("no network")
-
-        monkeypatch.setattr(dl_module.urllib.request, "urlopen", fail)
-
-        with pytest.raises(ConnectionError, match="no network"):
-            _http_get_json("https://api.github.com/repos/test/releases/latest")
 
 
 class TestGetRecoverySession:
@@ -419,7 +313,7 @@ class _FakeAdapter:
 class TestBuildRecoveryImage:
     @pytest.fixture(autouse=True)
     def _authenticated_payload(self, monkeypatch):
-        monkeypatch.setattr("osx_proxmox_next.recovery_verify.verify_image", lambda *_: {})
+        monkeypatch.setattr("osx_proxmox_next.downloader.verify_image", lambda *_: {})
     def test_success(self, tmp_path, monkeypatch):
         from osx_proxmox_next.downloader import _build_recovery_image
         from osx_proxmox_next.infrastructure import CommandResult

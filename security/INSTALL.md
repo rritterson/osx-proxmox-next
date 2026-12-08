@@ -58,7 +58,9 @@ CACHE=/var/lib/osx-next-assets
 The default profile allocation is 4 vCPUs, 8192 MiB and 100 GiB. The plan lists
 the emulated compatibility devices, EFI/boot/recovery disks, exact commands,
 storage and network settings. Use the selected node for CPU model detection.
-Record proposed and existing live KVM values separately. Choose an existing
+The installer allocates a guest identity when it runs. Supply approved SMBIOS
+values explicitly if the change record requires identical preview and execution
+values. Proxmox allocates the NIC address. Record proposed and existing live KVM values separately. Choose an existing
 isolated tagged network and confirm the tag, uplink and RBD pool match the
 approved host. The PVE firewall flag does not establish that filtering is active.
 

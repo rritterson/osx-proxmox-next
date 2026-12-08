@@ -21,7 +21,7 @@ from pathlib import Path
 import pytest
 
 import osx_proxmox_next.oc_builder as ocb
-from osx_proxmox_next.downloader import RESTRICTEVENTS_VERSION, DownloadError
+from osx_proxmox_next.downloader import DownloadError
 from osx_proxmox_next.infrastructure import CommandResult
 from osx_proxmox_next.oc_builder import (
     OC_COMPONENTS,
@@ -75,13 +75,6 @@ def test_component_pins_are_well_formed() -> None:
         assert comp.url.startswith("https://github.com/acidanthera/"), name
         assert comp.filename.endswith((".zip", ".tar.gz")), name
         assert comp.version, name
-
-
-def test_restrictevents_pin_matches_downloader() -> None:
-    """downloader.py keeps its own RestrictEvents constants for the legacy
-    inject path; the two pins must stay the same version."""
-    assert OC_COMPONENTS["RestrictEvents"].version == RESTRICTEVENTS_VERSION
-    assert RESTRICTEVENTS_VERSION in OC_COMPONENTS["RestrictEvents"].url
 
 
 def test_ocbinarydata_is_commit_pinned() -> None:

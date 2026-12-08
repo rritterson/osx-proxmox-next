@@ -12,6 +12,7 @@ from typing import Optional
 
 from .infrastructure import ProxmoxAdapter, get_proxmox_adapter
 from .domain import PlanStep
+from .install_guard import trusted_directory
 
 
 @dataclass
@@ -66,7 +67,6 @@ def apply_plan(
     if install_audit:
         # Keep the live log in the already approved cache. Do not create files
         # relative to an administrator's potentially untrusted current directory.
-        from .install_guard import trusted_directory
         out_dir = Path(steps[0].argv[4])
         trusted_directory(out_dir)
     else:

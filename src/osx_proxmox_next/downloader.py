@@ -12,13 +12,13 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
-from json import loads as json_loads
 from pathlib import Path
 from collections.abc import Callable
 from typing import Optional
 from urllib.parse import urlparse
 
 from .infrastructure import get_proxmox_adapter
+from .recovery_verify import RecoveryVerificationError, verify_image
 
 log = logging.getLogger(__name__)
 
@@ -62,50 +62,12 @@ _OSRECOVERY_URL = "https://osrecovery.apple.com/"
 _OSRECOVERY_IMAGE_URL = "https://osrecovery.apple.com/InstallationPayload/RecoveryImage"
 _MLB_ZERO = "00000000000000000"
 
-_GITHUB_API = "https://api.github.com/repos/lucid-fabrics/osx-proxmox-next/releases"
 _CHUNK_SIZE = 65536
 _MAX_RETRIES = 3
 _BACKOFF_SECONDS = [1, 2, 4]
 
 
 _OPENCORE_UNIVERSAL = "opencore-osx-proxmox-vm.iso"
-_ASSETS_TAG = "assets"
-
-# RestrictEvents silences the cosmetic "Memory Modules Misconfigured"
-# notification that macOS shows on every boot with the MacPro7,1 SMBIOS
-# (the real Mac Pro has 12 RAM slots; a VM's flat layout trips the check).
-# It is shipped and configured (revblock=pci via script_renderer.BOOT_ARGS_BASE)
-# but does NOT actually suppress the banner on Sequoia: measured with every
-# precondition met and the notifier still running. See the note there. The kext
-# is kept because it is correct configuration and costs nothing.
-RESTRICTEVENTS_VERSION = "1.1.6"
-RESTRICTEVENTS_ZIP = f"RestrictEvents-{RESTRICTEVENTS_VERSION}-RELEASE.zip"
-RESTRICTEVENTS_URL = (
-    "https://github.com/acidanthera/RestrictEvents/releases/download/"
-    f"{RESTRICTEVENTS_VERSION}/{RESTRICTEVENTS_ZIP}"
-)
-
-
-def download_restrictevents(
-    dest_dir: Path,
-    on_progress: ProgressCallback = None,
-    force: bool = False,
-) -> Path:
-    from .oc_builder import ensure_component
-    return ensure_component("RestrictEvents", dest_dir, on_progress)
-
-
-def ensure_restrictevents(dest_dir: Path) -> Optional[Path]:
-    """Integrity failure is fatal, including for cosmetic components."""
-    return download_restrictevents(dest_dir)
-
-
-def download_opencore(
-    macos: str, dest_dir: Path, on_progress: ProgressCallback = None, force: bool = False,
-) -> Path:
-    """Compatibility entry point; unverified prebuilt downloads are disabled."""
-    from .oc_builder import ensure_opencore_iso
-    return ensure_opencore_iso(macos, dest_dir, on_progress, force=force)
 
 
 def download_recovery(
@@ -178,7 +140,6 @@ def _stage_recovery(dest: Path, dmg_path: Path, chunklist_path: Path,
 
 
 def _build_recovery_image(dmg_path: Path, chunklist_path: Path, dest: Path) -> None:
-    from .recovery_verify import verify_image, RecoveryVerificationError
     try:
         evidence = verify_image(dmg_path, chunklist_path)
     except (OSError, RecoveryVerificationError) as exc:
@@ -216,7 +177,6 @@ def file_sha256(path: Path) -> str:
 
 
 def verify_recovery_cache(raw: Path, dmg: Path, chunklist: Path) -> dict:
-    from .recovery_verify import verify_image
     try:
         evidence = verify_image(dmg, chunklist)
         receipt = json.loads(raw.with_name(raw.name + ".verified.json").read_text())
@@ -240,48 +200,6 @@ def _align_raw_image(path: Path, alignment: int = _RAW_IMAGE_ALIGNMENT) -> None:
     if aligned != size:
         with path.open("r+b") as f:
             f.truncate(aligned)
-
-
-def _fetch_github_releases(version: str) -> list[dict]:
-    """Return a list of releases to search for assets, in priority order.
-
-    Order: version-tagged → latest → permanent 'assets' tag.
-    """
-    releases: list[dict] = []
-    seen_tags: set[str] = set()
-
-    for url in (
-        f"{_GITHUB_API}/tags/v{version}",
-        f"{_GITHUB_API}/latest",
-        f"{_GITHUB_API}/tags/{_ASSETS_TAG}",
-    ):
-        try:
-            data = _http_get_json(url)
-            tag = data.get("tag_name", "")
-            if tag and tag not in seen_tags:
-                seen_tags.add(tag)
-                releases.append(data)
-        except (urllib.error.HTTPError, DownloadError) as exc:
-            log.debug("Release fetch failed for %s: %s", url, exc)
-
-    if not releases:
-        raise DownloadError(
-            f"Could not fetch any GitHub release (tried v{version}, latest, {_ASSETS_TAG})."
-        )
-    return releases
-
-
-def _find_release_asset(release: dict, asset_name: str, *, required: bool = True) -> str:
-    for asset in release.get("assets", []):
-        if asset.get("name") == asset_name:
-            url = asset.get("browser_download_url", "")
-            if url:
-                return url
-    if required:
-        raise DownloadError(
-            f"Asset '{asset_name}' not found in release '{release.get('tag_name', '?')}'."
-        )
-    return ""
 
 
 def _generate_id(length: int) -> str:
@@ -337,7 +255,7 @@ def _get_recovery_image_info(
         raise DownloadError("Failed to get recovery image info") from exc
 
     info: dict[str, str] = {}
-    for line in output.split("\n"):
+    for line in output.splitlines():
         if ": " in line:
             key, value = line.split(": ", 1)
             if key in info:
@@ -485,12 +403,3 @@ def _do_download(
 
         if total and downloaded != total:
             raise OSError("Incomplete artifact download")
-
-
-def _http_get_json(url: str) -> dict:
-    req = urllib.request.Request(url, headers={
-        "User-Agent": "osx-proxmox-next",
-        "Accept": "application/vnd.github+json",
-    })
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        return json_loads(resp.read())
