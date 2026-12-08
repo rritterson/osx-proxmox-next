@@ -90,7 +90,12 @@ def main() -> int:
     args = parser.parse_args()
     try:
         check_target(args.vmid, args.storage, args.bridge, args.headless)
-        print(json.dumps(check_media(args.cache, args.macos), sort_keys=True))
+        evidence = check_media(args.cache, args.macos)
+        evidence["target"] = {
+            "node": socket.gethostname().split(".")[0], "vmid": args.vmid,
+            "storage": args.storage, "bridge": args.bridge, "macos": args.macos,
+        }
+        print(json.dumps(evidence, sort_keys=True))
     except (OSError, ValueError, DownloadError) as exc:
         print(f"Install preflight refused: {exc}")
         return 1

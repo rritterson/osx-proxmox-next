@@ -153,6 +153,18 @@ def test_cli_preflight(monkeypatch):
     assert rc == 0
 
 
+def test_cli_preflight_distinguishes_required_and_advisory_checks(monkeypatch, capsys):
+    from osx_proxmox_next.preflight import PreflightCheck
+
+    checks = [PreflightCheck("KVM ignore_msrs", False, "Current setting is N", required=False)]
+    monkeypatch.setattr(cli_module, "run_preflight", lambda: checks)
+    assert run_cli(["preflight"]) == 0
+    assert "WARN" in capsys.readouterr().out
+    checks.append(PreflightCheck("/dev/fuse present", False, "Device is missing"))
+    assert run_cli(["preflight"]) == 4
+    assert "FAIL" in capsys.readouterr().out
+
+
 def test_cli_bundle(monkeypatch, tmp_path):
     monkeypatch.setattr(cli_module, "export_log_bundle", lambda: tmp_path / "bundle.tar.gz")
     rc = run_cli(["bundle"])
@@ -1337,7 +1349,7 @@ def test_apply_ok_says_the_picker_waits_for_enter(monkeypatch, capsys):
     monkeypatch.setattr(cli_mod, "create_snapshot", lambda vmid: None)
     monkeypatch.setattr(cli_mod, "apply_plan",
                         lambda steps, execute, **kwargs: SimpleNamespace(ok=True, log_path="/tmp/a.log"))
-    config = SimpleNamespace(vmid=953)
+    config = SimpleNamespace(vmid=953, profile="desktop")
     rc = cli_mod._handle_apply_command(SimpleNamespace(execute=True), config, [])
     out = capsys.readouterr().out
     assert rc == 0

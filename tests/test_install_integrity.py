@@ -150,7 +150,8 @@ def test_headless_preview_does_not_touch_cache_or_run_apply(tmp_path, monkeypatc
     assert run_cli(_cli_args(cache)) == 0
     output = capsys.readouterr().out
     assert "4 cores, 8192 MiB RAM, 100 GiB" in output
-    assert ",tag=87,firewall=1" in output
+    assert ",tag=87,firewall=1,link_down=1" in output
+    assert "qm start 901" not in output
     assert "--machine q35 --bios ovmf" in output
     assert "--agent enabled=0 --onboot 0" in output
     assert "DmgLoading" in output and "Signed" in output
@@ -183,7 +184,29 @@ def test_install_audit_logs_evidence_and_failure_without_command_output(tmp_path
     assert result.log_path is not None
     log = result.log_path.read_text()
     assert "disposition=failed" in log
+    assert "vmid=901 storage=ci-rbd bridge=vmbr3" in log
+    assert "reason=" in log
     assert "source_commit=" in log
     assert "c" * 64 in log
     assert "sensitive diagnostic output" not in log
     assert os.stat(result.log_path).st_mode & 0o777 == 0o600
+
+
+def test_install_audit_inventory_only_records_the_owned_volumes(tmp_path):
+    class Adapter:
+        def run(self, argv):
+            if "osx_proxmox_next.install_guard" in argv:
+                return CommandResult(True, 0, '{"target":{"node":"test-node","vmid":901}}')
+            if argv[:2] == ["qm", "config"]:
+                return CommandResult(True, 0, "ide0: ci-rbd:vm-901-disk-0,size=1G\n"
+                                     "ide2: ci-rbd:vm-902-disk-4,size=3G\n"
+                                     "unused0: ci-rbd:vm-901-disk-1\n")
+            return CommandResult(True, 0, "")
+
+    config = VmConfig(901, "mac-ci", "tahoe", 4, 8192, 100, "vmbr3", "ci-rbd", iso_dir=str(tmp_path))
+    result = apply_plan(build_plan(config), execute=True, adapter=Adapter(), install_audit=True)
+    assert result.ok and result.log_path is not None
+    log = result.log_path.read_text()
+    assert '"node": "test-node"' in log and "run_id=" in log
+    assert 'owned_volumes=["ci-rbd:vm-901-disk-0", "ci-rbd:vm-901-disk-1"]' in log
+    assert "vm-902-disk-4" not in log

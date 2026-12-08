@@ -47,7 +47,7 @@ def oc_boot_args_script(vid: str, action: str, boot_args: tuple[str, ...] = ()) 
     env = f"GPU_BOOT_ARGS={shquote(' '.join(boot_args))} " if boot_args else ""
     return (
         mount_oc_disk_script(vid)
-        + f"{env}python3 - \"$OC_MNT/EFI/OC\" {action} <<'{_PYEOF}' && sync\n"
+        + f"{env}python3 -I - \"$OC_MNT/EFI/OC\" {action} <<'{_PYEOF}' && oc_commit\n"
         + source
         + ("" if source.endswith("\n") else "\n")
         + f"{_PYEOF}\n"

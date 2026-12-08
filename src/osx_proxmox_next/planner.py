@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import sys
 from dataclasses import dataclass
+from importlib import resources
 from pathlib import Path
 from shlex import quote as shquote
 
@@ -150,8 +151,9 @@ def _net0_value(config: VmConfig, macaddr: str = "") -> str:
     """Build the qm net0 value, honoring the optional VLAN tag."""
     mac = f",macaddr={macaddr}" if macaddr else ""
     tag = f",tag={config.vlan}" if config.vlan else ""
-    firewall = int(config.profile == "headless-ci")
-    return f"{config.net_model},bridge={config.bridge}{mac}{tag},firewall={firewall}"
+    isolated = config.profile == "headless-ci"
+    link = ",link_down=1" if isolated else ""
+    return f"{config.net_model},bridge={config.bridge}{mac}{tag},firewall={int(isolated)}{link}"
 
 
 def _network_steps(config: VmConfig, vmid: str, cpu_flag: str) -> list[PlanStep]:
@@ -285,7 +287,7 @@ def _recovery_steps(
                 "|| { echo 'ERROR: could not drop the EFI partition from the recovery image'; false; }; fi && "
                 # Fix HFS+ dirty/lock flags so Linux mounts read-write,
                 # then write OpenCore .contentFlavour + .contentDetails
-                f"RECOVERY_IMG={shquote(str(recovery_raw))} python3 -c '"
+                f"RECOVERY_IMG={shquote(str(recovery_raw))} python3 -I -c '"
                 "import struct,subprocess,os; "
                 "img=os.environ[\"RECOVERY_IMG\"]; "
                 "out=subprocess.check_output([\"sgdisk\",\"-i\",\"1\",img],text=True); "
@@ -377,17 +379,15 @@ def _disk_steps(ctx: _DiskBuildContext, macos_label: str) -> list[PlanStep]:
 
 
 def _boot_steps(config: VmConfig, vmid: str) -> list[PlanStep]:
-    """Hardware profile, boot order, and start VM."""
+    """Set boot order and start interactive VMs."""
     return [
         PlanStep(
             title="Set boot order",
             argv=["qm", "set", vmid, "--boot", "order=ide2;virtio0;ide0"],
         ),
-        PlanStep(
-            title="Start VM",
-            argv=["qm", "start", vmid],
-            risk="action",
-        ),
+        *([] if config.profile == "headless-ci" else [
+            PlanStep(title="Start VM", argv=["qm", "start", vmid], risk="action"),
+        ]),
     ]
 
 
@@ -414,21 +414,19 @@ def build_post_install_plan(vmid: int) -> list[PlanStep]:
             ],
         ),
         PlanStep(
-            title="Detach recovery disk",
-            argv=[
-                "bash", "-c",
-                f"if qm config {shquote(vid)} | grep -q '^ide2:'; then "
-                f"qm set {shquote(vid)} --delete ide2; fi",
-            ],
-            risk="action",
-        ),
-        PlanStep(
             title="Restore boot picker timeout",
             argv=["bash", "-c", restore_picker_timeout_script(vid)],
         ),
         PlanStep(
-            title="Set post-install boot order",
-            argv=["qm", "set", vid, "--boot", POST_INSTALL_BOOT_ORDER],
+            title="Set post-install boot order and detach recovery",
+            argv=[
+                "bash", "-c",
+                f"set -e; conf=$(qm config {shquote(vid)}); "
+                f"args=(--boot {shquote(POST_INSTALL_BOOT_ORDER)}); "
+                "if grep -q '^ide2:' <<<\"$conf\"; then args+=(--delete ide2); fi; "
+                f"qm set {shquote(vid)} \"${{args[@]}}\"",
+            ],
+            risk="action",
         ),
     ]
 
@@ -451,36 +449,11 @@ def stopped_guard(vid: str) -> str:
             "{ echo 'ERROR: the Mac is not stopped, so its OpenCore disk is not touched.'; false; }; } && ")
 
 
-def mount_oc_disk_script(vid: str, ro: bool = False, require_stopped: bool = False) -> str:
-    """Return bash that loop-mounts the VM's ide0 (OpenCore) disk at $OC_MNT.
-
-    Ends with ``&& `` so a caller appends its own command. A trap on EXIT (also reached by INT
-    and TERM) unmounts and detaches the loop device, whatever the outcome. *ro* mounts read only (for
-    reading versions); *require_stopped* makes the script itself refuse unless ``qm status``
-    says the VM is stopped, so no caller can write the disk of a running Mac.
-    """
-    q = shquote(vid)
-    return (
-        (stopped_guard(vid) if require_stopped else "")
-        + f"OC_VOL=$(qm config {q} | sed -n 's/^ide0: \\([^,]*\\).*/\\1/p') && "
-        "{ [ -n \"$OC_VOL\" ] || { echo 'ERROR: no ide0 (OpenCore) disk found'; false; }; } && "
-        "OC_PATH=$(pvesm path \"$OC_VOL\") && "
-        + activate_volume_snippet("OC_PATH")
-        # the trap is set before the loop device exists, so nothing between losetup and the trap can leak it; it frees
-        # the mount (lazily when busy), the loop device and the folder whatever ends the shell (also INT and TERM)
-        + "OC_MNT=$(mktemp -d) && export OC_MNT && OC_LOOP='' && "
-        "trap '{ umount \"$OC_MNT\" 2>/dev/null || umount -l \"$OC_MNT\" 2>/dev/null; }; "
-        "[ -z \"$OC_LOOP\" ] || losetup -d \"$OC_LOOP\" 2>/dev/null; "
-        "rmdir \"$OC_MNT\" 2>/dev/null' EXIT && trap 'exit 130' INT TERM && "
-        "OC_LOOP=$(losetup -fP --show \"$OC_PATH\") && "
-        # losetup -fP does not guarantee the partition node exists yet, the
-        # kernel creates it asynchronously and mount fails with
-        # "Can't lookup blockdev" on slower storage
-        + _partprobe_retry_snippet("OC_LOOP") + " && "
-        "{ [ -b \"${OC_LOOP}p1\" ] || { echo \"ERROR: ${OC_LOOP}p1 never appeared\"; "
-        "false; }; } && "
-        + ('mount -o ro "${OC_LOOP}p1" $OC_MNT && ' if ro else 'mount "${OC_LOOP}p1" $OC_MNT && ')
-    )
+def mount_oc_disk_script(vid: str, ro: bool = False, require_stopped: bool = True) -> str:
+    """Stage an owned boot disk and access its FAT filesystem in a libguestfs appliance."""
+    source = (resources.files("osx_proxmox_next") / "data/oc_disk.sh").read_text()
+    return (source + "\ntrap oc_cleanup EXIT; trap 'exit 130' INT TERM; "
+            + f"oc_open {shquote(vid)} {'ro' if ro else 'rw'} && ")
 
 
 def restore_picker_timeout_script(vid: str) -> str:
@@ -492,17 +465,17 @@ def restore_picker_timeout_script(vid: str) -> str:
     """
     return (
         mount_oc_disk_script(vid)
-        + "python3 -c '"
-        "import plistlib, os, sys; "
-        "p=os.environ[\"OC_MNT\"]+\"/EFI/OC/config.plist\"; "
+        + "python3 -I -c '"
+        "import plistlib, sys; p=sys.argv[1]; "
         "f=open(p,\"rb\"); c=plistlib.load(f); f.close(); "
         f"c[\"Misc\"][\"Boot\"][\"Timeout\"]={PICKER_TIMEOUT_INSTALLED}; "
         "f=open(p,\"wb\"); plistlib.dump(c,f); f.close(); "
-        f"sys.stderr.write(\"picker timeout restored to {PICKER_TIMEOUT_INSTALLED}s\\n\")' && "
+        f"sys.stderr.write(\"picker timeout restored to {PICKER_TIMEOUT_INSTALLED}s\\n\")' "
+        "\"$OC_MNT/EFI/OC/config.plist\" && "
         # plistlib emits self-closing tags that OpenCore's OcXmlLib rejects
         "sed -i 's|<array/>|<array></array>|g; s|<dict/>|<dict></dict>|g; "
-        "s|<data/>|<data></data>|g' $OC_MNT/EFI/OC/config.plist && "
-        "sync"
+        "s|<data/>|<data></data>|g' \"$OC_MNT/EFI/OC/config.plist\" && "
+        "oc_commit"
     )
 
 
@@ -750,15 +723,15 @@ def build_clone_plan(
             title="Regenerate vmgenid (Apple services isolation)",
             argv=["qm", "set", dst, "--vmgenid", vmgenid],
         ))
-        bridge, net_model, vlan = _parse_net0(current_net0)
-        fresh_mac = generate_mac()
-        tag = f",tag={vlan}" if vlan else ""
-        steps.append(PlanStep(
-            title="Assign fresh static MAC (Apple services isolation)",
-            argv=[
-                "qm", "set", dst,
-                "--net0", f"{net_model},bridge={bridge},macaddr={fresh_mac}{tag},firewall=0",
-            ],
-        ))
+        raw = next((line.partition(":")[2].strip() for line in (current_net0 or "").splitlines()
+                    if line.startswith("net0:")), "")
+        if raw:
+            model_and_mac, *options = raw.split(",")
+            model = model_and_mac.partition("=")[0]
+            net0 = ",".join([f"{model}={generate_mac()}", *(p for p in options if not p.startswith("macaddr="))])
+            steps.append(PlanStep(
+                title="Assign fresh static MAC (Apple services isolation)",
+                argv=["qm", "set", dst, "--net0", net0],
+            ))
 
     return steps

@@ -176,11 +176,32 @@ IGPU_ROMS: dict[str, Component] = {key: Component("v0.1", url, sha) for key, (_n
 
 
 def _sha256(path: Path) -> str:
+    with path.open("rb") as f:
+        return _sha256_stream(f)
+
+
+def _sha256_stream(stream) -> str:
     h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
+    for chunk in iter(lambda: stream.read(1 << 20), b""):
+        h.update(chunk)
     return h.hexdigest()
+
+
+def _open_component(path: Path):
+    """Open an archive once with cache ownership and file type checks."""
+    try:
+        archive = os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb")
+    except OSError as exc:
+        raise ChecksumError(f"Could not open cached OpenCore archive: {path.name}") from exc
+    try:
+        st = os.fstat(archive.fileno())
+        if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid()
+                or st.st_mode & 0o022 or st.st_nlink != 1 or st.st_size > 4 * 1024**3):
+            raise ChecksumError(f"Unsafe cached OpenCore archive: {path.name}")
+    except BaseException:
+        archive.close()
+        raise
+    return archive
 
 
 def _fetch_component(name: str, comp: Component, dest_dir: Path,
@@ -189,13 +210,15 @@ def _fetch_component(name: str, comp: Component, dest_dir: Path,
     dest = dest_dir / comp.filename
     if dest.is_symlink() or (dest.exists() and not dest.is_file()):
         raise ChecksumError(f"{name}: refusing symlink cache")
-    if dest.exists() and _sha256(dest) != comp.sha256:
-        raise ChecksumError(f"{name}: cached artifact integrity mismatch; quarantine before retry")
     if dest.exists():
+        with _open_component(dest) as archive:
+            if _sha256_stream(archive) != comp.sha256:
+                raise ChecksumError(f"{name}: cached artifact integrity mismatch; quarantine before retry")
         log.debug("%s cache hit: %s", name, dest)
         return dest
     _download_file(comp.url, dest, on_progress, "opencore")
-    actual = _sha256(dest)
+    with _open_component(dest) as archive:
+        actual = _sha256_stream(archive)
     if actual != comp.sha256:
         dest.unlink(missing_ok=True)
         raise ChecksumError(
@@ -282,22 +305,33 @@ def _extract_ocbd_resources(tar_path: Path, dest: Path) -> None:
         raise DownloadError(f"No OpenCanopy resources found in {tar_path.name}")
 
 
-def _write_repo_data(dest: Path) -> None:
-    """Write config.plist, SSDTs, and MCEReporterDisabler from package data."""
+def _repo_inputs():
     root = resources.files("osx_proxmox_next") / "data/opencore"
-    (dest / "EFI/OC").mkdir(parents=True, exist_ok=True)
-    (dest / "EFI/OC/config.plist").write_bytes(
-        (root / "config.plist").read_bytes()
-    )
-    acpi = dest / "EFI/OC/ACPI"
-    acpi.mkdir(parents=True, exist_ok=True)
-    for aml in ("SSDT-DTGP.aml", "SSDT-EC.aml", "SSDT-EHCI.aml", "SSDT-PLUG.aml"):
-        (acpi / aml).write_bytes((root / "ACPI" / aml).read_bytes())
-    mce = dest / "EFI/OC/Kexts/MCEReporterDisabler.kext/Contents"
-    mce.mkdir(parents=True, exist_ok=True)
-    (mce / "Info.plist").write_bytes(
-        (root / "MCEReporterDisabler.kext/Contents/Info.plist").read_bytes()
-    )
+    return {
+        name: (root / name).read_bytes()
+        for name in (
+            "config.plist", "ACPI/SSDT-DTGP.aml", "ACPI/SSDT-EC.aml",
+            "ACPI/SSDT-EHCI.aml", "ACPI/SSDT-PLUG.aml",
+            "MCEReporterDisabler.kext/Contents/Info.plist",
+        )
+    }
+
+
+def _write_repo_data(dest: Path) -> None:
+    for name, data in _repo_inputs().items():
+        target = dest / "EFI/OC" / ("Kexts/" + name if name.endswith(".plist") and name != "config.plist" else name)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+
+
+def _freeze_component(source: Path, dest: Path, expected: str) -> Path:
+    """Freeze same-user, single-link archives before parsing the verified bytes."""
+    with _open_component(source) as src:
+        with dest.open("xb") as dst:
+            shutil.copyfileobj(src, dst)
+    if _sha256(dest) != expected:
+        raise ChecksumError(f"OpenCore archive changed during staging: {source.name}")
+    return dest
 
 
 def _scaled_progress(on_progress: ProgressCallback, index: int,
@@ -323,11 +357,12 @@ def assemble_efi_tree(cache_dir: Path, work_dir: Path,
                       on_progress: ProgressCallback = None) -> Path:
     """Download all pinned components and lay out the EFI tree in *work_dir*."""
     items = list(OC_COMPONENTS.items())
-    archives = {
-        name: _fetch_component(name, comp, cache_dir,
-                               _scaled_progress(on_progress, idx, len(items)))
-        for idx, (name, comp) in enumerate(items)
-    }
+    staging = work_dir / "archives"
+    staging.mkdir(mode=0o700)
+    archives = {}
+    for idx, (name, comp) in enumerate(items):
+        source = _fetch_component(name, comp, cache_dir, _scaled_progress(on_progress, idx, len(items)))
+        archives[name] = _freeze_component(source, staging / comp.filename, comp.sha256)
 
     tree = work_dir / "tree"
     _extract_zip_files(archives["OpenCorePkg"], _OC_PKG_FILES, tree)
@@ -385,12 +420,21 @@ def stamp_path(iso: Path) -> Path:
     return iso.with_name(iso.name + ".pins")
 
 
+def image_receipt(iso: Path) -> dict:
+    return {
+        "sha256": _sha256(iso),
+        "components": component_manifest(),
+        "recipe_sha256": _sha256(Path(__file__)),
+        "package_inputs": {name: hashlib.sha256(data).hexdigest() for name, data in _repo_inputs().items()},
+    }
+
+
 def is_current(iso: Path) -> bool:
     """True when *iso* was assembled locally from the current pins."""
     try:
         receipt = json.loads(iso.with_name(iso.name + ".sha256.json").read_text())
         return (not iso.is_symlink() and stamp_path(iso).read_text() == pins_stamp()
-                and receipt == {"sha256": _sha256(iso), "components": component_manifest()})
+                and receipt == image_receipt(iso))
     except (OSError, ValueError, KeyError, TypeError):
         return False
 
@@ -413,7 +457,7 @@ def build_opencore_iso(dest_dir: Path, on_progress: ProgressCallback = None) -> 
         pins = work_dir / "pins"
         receipt = work_dir / "receipt"
         pins.write_text(pins_stamp())
-        receipt.write_text(json.dumps({"sha256": _sha256(iso_tmp), "components": component_manifest()}, sort_keys=True))
+        receipt.write_text(json.dumps(image_receipt(iso_tmp), sort_keys=True))
         published = []
         try:
             for src, dest in ((pins, stamp_path(iso)), (receipt, iso.with_name(iso.name + ".sha256.json")), (iso_tmp, iso)):

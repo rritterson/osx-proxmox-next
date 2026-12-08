@@ -242,8 +242,9 @@ def test_the_bios_card_carries_the_qr_code_inside_the_frame(bash, vm, tmp_path):
 def test_the_bash_trap_exits_and_restores_the_callers_handler():
     for name in ("nullmoth_oc_patch", "gpu_oc_boot_args"):
         body = BASH[BASH.index(f"function {name}()"):]
-        body = body[:body.index("\n}\n")]
-        assert "exit 130" in body and "old_trap=$(trap -p INT TERM)" in body and 'eval "$old_trap"' in body
+        body = body[:body.index("\n)\n")]
+        assert f"function {name}() (" in body
+        assert "exit 130" in body and "trap oc_cleanup EXIT" in body
 
 
 def test_the_amfipass_hash_is_passed_to_the_patcher():

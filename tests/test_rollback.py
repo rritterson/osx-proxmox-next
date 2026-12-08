@@ -1,9 +1,10 @@
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import pytest
 
 from osx_proxmox_next.infrastructure import CommandResult, ProxmoxAdapter
-from osx_proxmox_next.rollback import create_snapshot, rollback_hints, RollbackSnapshot
+from osx_proxmox_next.rollback import create_snapshot, rollback_hints, RollbackSnapshot, SnapshotError
 
 
 def _fake_adapter(ok: bool, output: str = "") -> ProxmoxAdapter:
@@ -20,15 +21,15 @@ def test_create_snapshot_success(monkeypatch, tmp_path):
     snap = create_snapshot(900, adapter=adapter)
     assert snap.vmid == 900
     assert snap.path.exists()
+    assert snap.path.stat().st_mode & 0o777 == 0o600
     assert "boot: order=ide2" in snap.path.read_text()
 
 
 def test_create_snapshot_failure(monkeypatch, tmp_path):
     monkeypatch.setattr(Path, "cwd", lambda: tmp_path)
     adapter = _fake_adapter(ok=False, output="")
-    snap = create_snapshot(900, adapter=adapter)
-    assert snap.path.exists()
-    assert "No existing VM config captured" in snap.path.read_text()
+    with pytest.raises(SnapshotError, match="Could not capture"):
+        create_snapshot(900, adapter=adapter)
 
 
 def test_create_snapshot_writes_file(monkeypatch, tmp_path):

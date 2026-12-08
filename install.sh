@@ -25,13 +25,41 @@ for name in OSX_NEXT_REPO_URL OSX_NEXT_REPO_DIR OSX_NEXT_BRANCH OSX_NEXT_VENV_DI
 done
 
 source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+git_source() {
+  env -i PATH="$PATH" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+    git --no-replace-objects -c core.attributesFile=/dev/null -C "$source_dir" "$@"
+}
+trusted_dir() {
+  local mode
+  [[ -d "$1" && ! -L "$1" && $(stat -c '%u' -- "$1") == 0 ]] || die "Unsafe directory: $1"
+  mode=$(stat -c '%a' -- "$1")
+  (( (8#$mode & 022) == 0 )) || die "Writable by another user: $1"
+}
+if ! "$preview"; then
+  [[ "$EUID" == 0 ]] || die "Installation under /opt requires root"
+  ancestor=$source_dir
+  while :; do
+    trusted_dir "$ancestor"
+    [[ "$ancestor" != / ]] || break
+    ancestor=$(dirname -- "$ancestor")
+  done
+  trusted_dir "$source_dir/.git"
+  # Local attributes can change the contents produced by git archive.
+  [[ ! -e "$source_dir/.git/info/attributes" && ! -L "$source_dir/.git/info/attributes" ]] \
+    || die "Remove local archive attributes or make a fresh trusted checkout"
+  [[ ! -e "$source_dir/.git/objects/info/alternates" ]] \
+    || die "Make a fresh checkout with its own Git objects"
+  unsafe=$(find "$source_dir/.git" \( -type l -o ! -user root -o -perm /022 \) -print -quit)
+  [[ -z "$unsafe" ]] || die "Git metadata must be root-owned and protected from other users"
+fi
 [[ -d "$source_dir/.git" && ! -L "$source_dir/.git" ]] || die "Run from a regular Git checkout"
-[[ $(git -C "$source_dir" rev-parse HEAD) == "$sha" ]] || die "Checkout does not match approval"
-if git -C "$source_dir" symbolic-ref -q HEAD >/dev/null; then
+[[ $(git_source rev-parse HEAD) == "$sha" ]] || die "Checkout does not match approval"
+if git_source symbolic-ref -q HEAD >/dev/null; then
   die "Check out the approved commit with git checkout --detach"
 fi
-git -C "$source_dir" show "$sha:install.sh" | cmp -s -- "$source_dir/install.sh" - \
+git_source show "$sha:install.sh" | cmp -s -- "$source_dir/install.sh" - \
   || die "Bootstrap differs from the approved commit"
+tree=$(git_source rev-parse "$sha^{tree}")
 
 base=/opt/osx-proxmox-next-releases
 release=$base/$sha
@@ -48,12 +76,6 @@ fi
 [[ "$EUID" == 0 ]] || die "Installation under /opt requires root"
 [[ "$(uname -m)" == x86_64 ]] && command -v qm >/dev/null || die "Run on an x86-64 Proxmox VE node"
 python3 -I -c 'import sys; sys.exit(sys.version_info < (3, 9))' || die "Python 3.9+ required"
-trusted_dir() {
-  local mode
-  [[ -d "$1" && ! -L "$1" && $(stat -c '%u' -- "$1") == 0 ]] || die "Unsafe directory: $1"
-  mode=$(stat -c '%a' -- "$1")
-  (( (8#$mode & 022) == 0 )) || die "Writable by another user: $1"
-}
 trusted_dir /opt
 if [[ ! -e "$base" && ! -L "$base" ]]; then mkdir -- "$base"; fi
 trusted_dir "$base"
@@ -74,9 +96,9 @@ finish() {
   return "$status"
 }
 trap finish EXIT
-audit "source_commit=$sha"
+audit "source_commit=$sha source_tree=$tree"
 mkdir -- "$release/source"
-git -C "$source_dir" archive "$sha" | tar -x -C "$release/source"
+git_source archive "$sha" | tar -x -C "$release/source"
 python3 -I -m venv "$venv"
 pip_run() {
   local var

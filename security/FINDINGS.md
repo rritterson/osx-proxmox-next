@@ -16,6 +16,29 @@ retains the OpenCorePkg BSD notice in package data.
 | CLI previews could download and write snapshots or logs | Plan and apply preview avoid those mutations. Explicit script export writes only a new path. |
 | Automated retry could destroy another VM after a failed create | TUI refuses existing IDs on retry. The live planner checks the cluster ID and storage, and aborts if a create step fails. |
 
+## Independent review follow-up
+
+| Finding | Control |
+| --- | --- |
+| 1. Ceph post-install | Stage the owned volume through QEMU, write the picker change back, then detach recovery and set the boot order. |
+| 2. Guest-writable boot media | Open the expected FAT partition in a libguestfs appliance and check that the VM is stopped before accessing its boot disk. |
+| 3. First boot isolation | Provision headless VMs stopped with the NIC disconnected and its firewall flag enabled. Require site verification before connecting it. |
+| 4. Archive integrity | Check cache ownership, file type, permissions and link count. Verify and extract a private copy. |
+| 5. Bootstrap source binding | Disable replacement refs and external Git overrides. Require a protected checkout and record its tree SHA. |
+| 6. OpenCore receipt scope | Bind the image to the third-party manifest, build recipe and bundled EFI inputs. |
+| 7. Privileged subprocesses | Use a fixed search path and working directory for root adapter commands and isolate inline Python. |
+| 8. Bash cleanup ownership | Clear inherited cleanup handles and remove automatic VM destruction from the error trap. |
+| 9. Rollback capture | Require a usable VM configuration and store it in an exclusive private file before destructive operations. |
+| 10. Installation and resume instructions | Link release instructions to the release commit and resume GPU setup with the locally reviewed script. |
+| 11. Release credentials | Run hash-locked tests in a read-only job before starting either publishing job. |
+| 12. Clone NIC policy | Preserve the source NIC options while regenerating its MAC when requested. |
+| 13. ARM uploads | Retrieve the VM's SSH host key through its Proxmox guest agent and require a matching key before transferring files. |
+| 14. ARM base image | Commit the dated Debian build and SHA-512 digest and verify cached and downloaded copies against that pin. |
+| 15. Install audit | Record the run, verified target, observed owned volumes, and bounded failure reason. |
+| 16. Preflight status | Exit with failure for required checks. Treat the live KVM setting as advisory. |
+
+## Deployment gates
+
 **P0** Live Tahoe recovery distribution and boot are unverified. The Cloud
 test obtained metadata over HTTPS and received HTTP 404 when fetching the
 chunklist. A later metadata request received HTTP 403. Verify a complete paired
@@ -33,11 +56,10 @@ recovery work copy. A compromised host administrator can forge local receipts.
 Artifact download and DMG verification can run before VM creation, but this
 change does not introduce privilege separation for every build step.
 
-**P1** The optional ARM, GPU passthrough, iGPU and third-party driver maintenance
-paths did not receive the headless CI hardening. Some discover executable
-releases dynamically and perform separate host changes. Keep them out of CI
-deployment. Legacy standalone new-VM creation remains disabled pending a
-reviewed port or removal of its historical implementation.
+**P1** Optional GPU, iGPU and third-party driver features still have their own
+runtime dependencies and may perform separate host changes. They are outside the
+headless CI deployment scope. Legacy standalone new-VM creation remains
+disabled pending a reviewed port or removal of its historical implementation.
 
 **P1** Confirm upstream licensing and macOS terms apply to the intended
 distribution and hardware. The PR does not redistribute recovery images.

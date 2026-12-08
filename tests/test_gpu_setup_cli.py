@@ -368,7 +368,7 @@ def test_vm_step_refusal_decline_and_failure(host, monkeypatch):
     assert code == 0 and "Nothing was changed." in out
     bad = ApplyResult(False, [StepResult("Attach GPU", "c", False, 1, "")], Path("/tmp/log"))
     monkeypatch.setattr("osx_proxmox_next.executor.apply_plan", lambda *a, **k: bad)
-    monkeypatch.setattr("osx_proxmox_next.rollback.create_snapshot", lambda vmid: None)
+    monkeypatch.setattr("osx_proxmox_next.rollback.create_snapshot", lambda vmid, **kwargs: None)
     code, out = go(host, "--yes", session=s)
     assert code == 1 and "FAILED at step: Attach GPU" in out
     monkeypatch.setattr("osx_proxmox_next.executor.apply_plan", lambda *a, **k: ApplyResult(False, [], Path("/tmp/log")))

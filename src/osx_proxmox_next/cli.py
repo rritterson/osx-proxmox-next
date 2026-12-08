@@ -23,7 +23,7 @@ from .planner import build_plan, build_destroy_plan, build_edit_plan, build_clon
 from .services import fetch_vm_info, get_proxmox_adapter
 from .script_renderer import render_script
 from .preflight import run_preflight
-from .rollback import create_snapshot
+from .rollback import SnapshotError, create_snapshot
 from .install_guard import trusted_directory
 from .oc_builder import component_manifest, ensure_opencore_iso as download_opencore
 from .support import SUPPORT_LINE, SUPPORT_LINES_POST_INSTALL
@@ -259,6 +259,9 @@ def _handle_apply_command(args: argparse.Namespace, config: VmConfig, steps: lis
     if result.ok:
         print(f"Apply OK. Log: {result.log_path}")
         print()
+        if config.profile == "headless-ci":
+            print("VM is stopped and its NIC is disconnected. Verify the isolated network before enabling the link and starting.")
+            return 0
         print("The VM waits at the OpenCore boot picker: open its console and press")
         print("Enter on the macOS entry to boot recovery. It never boots on its own.")
         print()
@@ -282,6 +285,8 @@ def _print_install_preview(config: VmConfig, steps: list) -> None:
     print(f"Network: {config.bridge}, VLAN {config.vlan or 'untagged'}, profile {config.profile}")
     print("Packages installed by apply: none. Required tools: dmg2img gdisk parted dosfstools util-linux.")
     print("Host settings: no changes. Inspect live ignore_msrs separately; approve any change independently.")
+    if config.profile == "headless-ci":
+        print("Startup: VM remains stopped with its NIC disconnected pending network verification.")
     print("Assets staged separately: Apple recovery DMG/chunklist, authenticated with Apple EFI ROM key 1.")
     for component in component_manifest():
         print(f"  {component['name']} {component['version']} {component['sha256']} {component['url']}")
@@ -295,8 +300,9 @@ def _dispatch_simple_commands(args: argparse.Namespace) -> int | None:
     if args.cmd == "preflight":
         checks = run_preflight()
         for check in checks:
-            print(f"{'OK' if check.ok else 'FAIL'} {check.name}: {check.details}")
-        return 0
+            result = "OK" if check.ok else "FAIL" if check.required else "WARN"
+            print(f"{result} {check.name}: {check.details}")
+        return 0 if all(check.ok or not check.required for check in checks) else 4
     if args.cmd == "bundle":
         print(export_log_bundle())
         return 0
@@ -440,7 +446,11 @@ def run_cli(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    rc = _dispatch_simple_commands(args)
+    try:
+        rc = _dispatch_simple_commands(args)
+    except SnapshotError as exc:
+        print(f"Operation refused: {exc}")
+        return 4
     if rc is not None:
         return rc
 

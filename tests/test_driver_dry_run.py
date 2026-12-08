@@ -28,7 +28,7 @@ class ReadOnlyPve(DPve):
         if argv[0] == "bash":      # the plan may read the versions off the OpenCore disk (a read only mount), never write
             calls = [l for l in argv[2].splitlines() if l.startswith("OC_KEXT") is False and '"$OC_MNT/EFI/OC"' in l]
             assert calls and all(" versions " in c or " marker " in c for c in calls), f"a dry run wrote to the OpenCore disk: {calls}"
-            assert "-o ro" in argv[2], "a dry run mounted the OpenCore disk read write"
+            assert 'oc_open 109 ro &&' in argv[2], "a dry run opened the OpenCore disk read write"
             return super().run(argv)
         assert argv[0] in ("qm", "pvesm", "kpartx", "dmsetup", "losetup", "lvs"), f"a dry run ran {argv[0]}"   # the release of read maps
         if argv[0] == "kpartx":

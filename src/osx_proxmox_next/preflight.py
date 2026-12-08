@@ -30,6 +30,7 @@ class PreflightCheck:
     ok: bool
     details: str
     fix: tuple[FixCommand, ...] = ()   # empty when there is no safe automatic fix
+    required: bool = True
 
     @property
     def why(self) -> str:
@@ -108,6 +109,8 @@ _BUILD_BINARIES: dict[str, str] = {
     "losetup": "mount",
     "mkfs.fat": "dosfstools",
     "blkid": "util-linux",
+    "guestmount": "libguestfs-tools",
+    "guestunmount": "libguestfs-tools",
 }
 
 
@@ -146,7 +149,7 @@ def _check_ignore_msrs(
 
     details = (f"Current ignore_msrs={live or 'unavailable'} (persistent kvm.conf setting: {persisted}). "
                "Upstream expects Y for macOS. This is a host-wide setting. Review it separately with an administrator.")
-    return PreflightCheck(name="KVM ignore_msrs", ok=False, details=details)
+    return PreflightCheck(name="KVM ignore_msrs", ok=False, details=details, required=False)
 
 
 def _check_iommu(cmdline_path: Path | None = None) -> PreflightCheck:
@@ -243,6 +246,11 @@ def run_preflight() -> list[PreflightCheck]:
             details="Required for hardware acceleration",
         )
     )
+    checks.append(PreflightCheck(
+        name="/dev/fuse present",
+        ok=Path("/dev/fuse").is_char_device(),
+        details="Required to access the OpenCore filesystem through libguestfs",
+    ))
     checks.append(
         PreflightCheck(
             name="Root privileges",

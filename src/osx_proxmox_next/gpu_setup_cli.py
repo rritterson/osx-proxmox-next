@@ -415,7 +415,7 @@ def _step_vm(s: Session, io: _Io, args: argparse.Namespace) -> int | None:
         return _finish_nvidia(s, io, args)
     from .executor import apply_plan
     from .rollback import create_snapshot
-    create_snapshot(s.state["vm"])
+    create_snapshot(s.state["vm"], adapter=s.pve)
     s.begin_attach()
     result = apply_plan(plan.steps, execute=True)
     if not result.ok:

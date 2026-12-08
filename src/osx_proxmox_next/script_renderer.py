@@ -218,7 +218,7 @@ def _plist_patch_script(
     boot_args = f"{BOOT_ARGS_BASE}{' -v' if verbose_boot else ''}"
 
     return (
-        "python3 -c '"
+        "python3 -I -c '"
         "import plistlib; "
         "import os; oc_dest=os.environ[\"OC_DEST\"]; "
         "f=open(oc_dest+\"/EFI/OC/config.plist\",\"rb\"); p=plistlib.load(f); f.close(); "

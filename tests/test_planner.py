@@ -77,7 +77,7 @@ def test_recovery_stamp_stale_cleanup_before_python3() -> None:
     stamp = next(s for s in steps if s.title == "Stamp recovery with Apple icon flavour")
     cmd = stamp.command
     assert "losetup -j" not in cmd
-    python3_pos = cmd.index("python3 -c")
+    python3_pos = cmd.index("python3 -I -c")
     # Ensure RLOOP=$(losetup...) is after python3 (conditional on python3 success)
     rloop_assign_pos = cmd.index("RLOOP=$(losetup")
     assert python3_pos < rloop_assign_pos, "RLOOP must be set after python3 succeeds"
@@ -916,9 +916,8 @@ def test_build_post_install_plan_step_order() -> None:
     steps = build_post_install_plan(102)
     assert [s.title for s in steps] == [
         "Verify VM is stopped",
-        "Detach recovery disk",
         "Restore boot picker timeout",
-        "Set post-install boot order",
+        "Set post-install boot order and detach recovery",
     ]
 
 
@@ -934,7 +933,7 @@ def test_build_post_install_plan_refuses_running_vm() -> None:
 def test_build_post_install_plan_detaches_ide2() -> None:
     from osx_proxmox_next.planner import build_post_install_plan
     steps = build_post_install_plan(102)
-    cmd = steps[1].command
+    cmd = steps[2].argv[2]
     assert "--delete ide2" in cmd
     assert "'^ide2:'" in cmd  # idempotency guard
     assert "if " in cmd  # propagates qm set failures (not masked by || true)
@@ -948,24 +947,24 @@ def test_build_post_install_plan_restores_picker_timeout() -> None:
     """
     from osx_proxmox_next.planner import build_post_install_plan
     from osx_proxmox_next.script_renderer import PICKER_TIMEOUT_INSTALLED
-    cmd = build_post_install_plan(102)[2].command
+    cmd = build_post_install_plan(102)[1].argv[2]
     assert f'"Timeout"]={PICKER_TIMEOUT_INSTALLED}' in cmd
-    assert "losetup" in cmd and "mount" in cmd
-    assert "losetup -d" in cmd  # loop device released on exit
+    assert "guestmount" in cmd and "guestunmount" in cmd
+    assert "oc_commit" in cmd and "losetup" not in cmd
     assert "<array/>" in cmd  # OcXmlLib self-closing-tag fixup
 
 
 def test_build_post_install_plan_correct_boot_order() -> None:
     from osx_proxmox_next.planner import build_post_install_plan
     steps = build_post_install_plan(102)
-    assert f"--boot '{POST_INSTALL_BOOT_ORDER}'" in steps[3].command
+    assert f"--boot '{POST_INSTALL_BOOT_ORDER}'" in steps[2].argv[2]
 
 
 def test_build_post_install_plan_targets_correct_vmid() -> None:
     from osx_proxmox_next.planner import build_post_install_plan
     steps = build_post_install_plan(999)
-    assert "qm set 999" in steps[1].command
-    assert "qm set 999" in steps[3].command
+    assert "oc_open 999 rw" in steps[1].argv[2]
+    assert "qm set 999" in steps[2].argv[2]
 
 
 def test_recovery_icon_stamp_is_nonfatal():
