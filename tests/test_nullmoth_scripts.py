@@ -6,6 +6,7 @@ import io
 import subprocess
 import tarfile
 from pathlib import Path
+from shlex import quote
 
 import pytest
 
@@ -74,6 +75,7 @@ class FirstBoot:
                          ("/bin/launchctl", "launchctl"), ("/usr/bin/pmset", "pmset"), ("/usr/sbin/ioreg", "ioreg"),
                          ("/usr/bin/kmutil", "kmutil"), ("/usr/sbin/ipconfig", "ipconfig"), ("/sbin/shutdown", "shutdown"),
                          ("/usr/bin/shasum -a 256", "shasum -a 256"), ("/bin/bash ", "bash "),
+                         ("/var/tmp/nullmoth-pkg.XXXXXX", quote(str(tmp / "nullmoth-pkg.XXXXXX"))),
                          ("LOAD_WAIT=300", "LOAD_WAIT=5")):
             assert old in text, old
             text = text.replace(old, new)

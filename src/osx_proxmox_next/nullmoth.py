@@ -133,7 +133,7 @@ def oc_patch_script(vid: str, action: str, amfipass_zip: Path | None = None) -> 
         env = f"AMFIPASS_ZIP={shquote(str(amfipass_zip))} AMFIPASS_SHA256={shquote(AMFIPASS.sha256)} "
     return (
         mount_oc_disk_script(vid)
-        + f"{env}python3 - \"$OC_MNT/EFI/OC\" {action} <<'{_PYEOF}' && sync\n"
+        + f"{env}python3 -I - \"$OC_MNT/EFI/OC\" {action} <<'{_PYEOF}' && oc_commit\n"
         + source
         + ("" if source.endswith("\n") else "\n")
         + f"{_PYEOF}\n"

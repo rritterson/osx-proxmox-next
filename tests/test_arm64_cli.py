@@ -29,7 +29,7 @@ def test_plan_prints_every_step_without_running_anything(capsys):
     assert run_cli(BASE) == 0
     out = capsys.readouterr().out
     assert " 4. Create the runner VM\n    qm create 478 --name macos27-runner" in out
-    assert "Fetch the Debian 13 cloud image\n    bash script (3 arguments)" in out
+    assert "Fetch the Debian 13 cloud image\n    bash script (4 arguments)" in out
     assert "qm start 478" in out
 
 

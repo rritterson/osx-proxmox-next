@@ -313,7 +313,7 @@ def test_bash_settle_watches_for_the_picker_coming_back(bash_text: str) -> None:
     assert "kept resetting to the boot picker" in install
 
 
-def test_auto_boot_is_restored_with_recovery_detached() -> None:
+def test_auto_boot_is_restored_before_recovery_is_detached() -> None:
     """Timeout=0 only protects the install from booting recovery. Left in
     place after the detach, every later boot of the VM waits for a return."""
     console, events, _ = _run([
@@ -321,22 +321,23 @@ def test_auto_boot_is_restored_with_recovery_detached() -> None:
         (1100, PICKER), (1130, MACOS), (1700, PICKER), (1730, MACOS)])
     calls = console.qm_calls
     detach = calls.index(("set", "--delete", "ide2"))
-    assert calls[detach + 1] == ("restore-timeout",)
-    assert calls[detach + 2] == ("start",)
+    assert calls[detach - 1] == ("restore-timeout",)
+    assert calls[detach + 1] == ("start",)
     assert not any("auto-boot" in e for e in events)
 
 
-def test_a_failed_auto_boot_restore_is_reported_not_fatal() -> None:
+def test_a_failed_auto_boot_restore_leaves_recovery_attached() -> None:
     clock = FakeClock()
     console = FakeConsole(clock, [
         (0, 0), (30, PICKER), (60, 0), (200, MACOS), (1000, PICKER),
         (1100, PICKER), (1130, MACOS), (1700, PICKER), (1730, MACOS)])
     console.restore_error = "ERROR: no ide0 (OpenCore) disk found"
     events: list[str] = []
-    run_unattended_install(console, 128, on_event=events.append,
-                           clock=clock.monotonic, sleep=clock.sleep)
-    assert any("post-install" in e and "no ide0" in e for e in events)
-    assert any("Done" in e for e in events)
+    with pytest.raises(UnattendedError, match="no ide0"):
+        run_unattended_install(console, 128, on_event=events.append,
+                               clock=clock.monotonic, sleep=clock.sleep)
+    assert ("set", "--delete", "ide2") not in console.qm_calls
+    assert ("start",) not in console.qm_calls
 
 
 def test_qmconsole_restore_picker_timeout_runs_the_post_install_patch() -> None:
@@ -359,18 +360,18 @@ def test_qmconsole_restore_picker_timeout_runs_the_post_install_patch() -> None:
     assert silent.restore_picker_timeout() == "exit code 3"
 
 
-def test_bash_restores_auto_boot_after_the_detach(bash_text: str) -> None:
+def test_bash_restores_auto_boot_before_the_detach(bash_text: str) -> None:
     from osx_proxmox_next.script_renderer import PICKER_TIMEOUT_INSTALLED
     m = re.search(r"^PICKER_TIMEOUT_INSTALLED=(\d+)$", bash_text, re.M)
     assert m and int(m.group(1)) == PICKER_TIMEOUT_INSTALLED
     fn = bash_text[bash_text.index("function unattended_open_recovery_terminal()"):]
-    assert fn.index('--delete "$recovery_slot"') < fn.index('restore_picker_timeout "$vmid"') \
+    assert fn.index('restore_picker_timeout "$vmid"') < fn.index('--delete "$recovery_slot"') \
         < fn.index('qm start "$vmid"')
     restore = bash_text[bash_text.index("function restore_picker_timeout()"):]
-    restore = restore[:restore.index("\n}\n")]
+    restore = restore[:restore.index("\n)\n")]
     assert 'c["Misc"]["Boot"]["Timeout"]' in restore
     assert "<dict></dict>" in restore   # OcXmlLib rejects self-closing tags
-    assert "umount" in restore and "losetup -d" in restore
+    assert "oc_open" in restore and "oc_commit" in restore
 
 
 def test_bash_offers_post_install(bash_text: str) -> None:
@@ -384,11 +385,11 @@ def test_bash_offers_post_install(bash_text: str) -> None:
     assert "--delete ide2" in fn
     assert 'restore_picker_timeout "$vmid"' in fn
     assert '--boot "order=ide0;virtio0"' in fn
-    assert "status: stopped" in fn
-    assert 'return "$rc"' in fn   # a failed patch must not exit 0
+    assert fn.index("restore_picker_timeout") < fn.index("--delete ide2")
+    assert 'recovery remains attached"; return 1' in fn
     assert 'if post_install "${2:-}"; then exit 0; else exit 1; fi' in bash_text
     steps = bash_text[bash_text.index('echo -e "\\n${INFO}${YW}Next steps:${CL}"'):]
-    assert "post-install ${VMID}" in steps[:1500]
+    assert "post-install %s" in steps[:1500]
 
 
 def test_picker_timeout_raises() -> None:

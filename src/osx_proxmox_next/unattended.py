@@ -29,6 +29,7 @@ import time
 from collections.abc import Callable
 
 from .planner import restore_picker_timeout_script
+from .infrastructure import privileged_context
 
 log = logging.getLogger(__name__)
 
@@ -124,7 +125,7 @@ class QmConsole:
     def __init__(self, vmid: int, runner: Callable[..., "subprocess.CompletedProcess"] = subprocess.run,
                  sleep: Callable[[float], None] = time.sleep, probe_path: str | None = None):
         self.vmid = str(vmid)
-        self._run = runner
+        self._run = (lambda *args, **kwargs: runner(*args, **kwargs, **privileged_context())) if runner is subprocess.run else runner
         self._sleep = sleep
         # *probe_path* lets another reader (the TUI's live screen) grab frames into its own file
         # without ever touching the install driver's probe.
@@ -451,14 +452,13 @@ def run_unattended_install(
     # merely walks entries (right+ret) proved flaky: one missed keystroke
     # boots recovery and the install silently stalls there.
     _wait_first_reboot(console, on_event, clock, sleep)
-    on_event("First reboot reached; detaching recovery so the picker has one entry")
+    on_event("First reboot reached; preparing OpenCore before detaching recovery")
     console.qm("stop")
     _wait_stopped(console, clock, sleep)
-    console.qm("set", "--delete", recovery_slot)
     restore_error = console.restore_picker_timeout()
     if restore_error:
-        on_event(f"Could not restore the picker's auto-boot ({restore_error}); run "
-                 "post-install after the install or every boot will wait for return")
+        raise UnattendedError(f"OpenCore update failed; recovery remains attached: {restore_error}")
+    console.qm("set", "--delete", recovery_slot)
     console.qm("start")
     on_event("Recovery detached; continuing hands-off")
     on_event(PHASE_MARK + "restarts")

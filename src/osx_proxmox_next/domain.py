@@ -47,6 +47,7 @@ class VmConfig:
     cpu_model: str = ""
     net_model: str = "vmxnet3"
     vlan: int = 0  # 0 = untagged
+    profile: str = "standard"
 
 
 @dataclass
@@ -127,6 +128,7 @@ def validate_config(config: VmConfig) -> list[str]:
         issues.append(f"At least {MIN_DISK_GB} GB disk is required.")
     if not re.fullmatch(r"vmbr[0-9]+", config.bridge):
         issues.append("Bridge must match vmbr<N> (e.g. vmbr0).")
+    issues.extend(_validate_profile_paths(config))
     if config.vlan and not (1 <= config.vlan <= 4094):
         issues.append("VLAN tag must be between 1 and 4094 (or 0 for untagged).")
     if config.name and not re.fullmatch(r"[a-zA-Z0-9]([a-zA-Z0-9.\-]*[a-zA-Z0-9])?", config.name):
@@ -162,4 +164,24 @@ def validate_config(config: VmConfig) -> list[str]:
         config.vmgenid,
     ):
         issues.append("vmgenid must be a valid uppercase UUID.")
+    return issues
+
+
+def _validate_profile_paths(config: VmConfig) -> list[str]:
+    issues = []
+    if config.profile not in ("standard", "headless-ci"):
+        issues.append("Unknown VM profile.")
+    if config.profile == "headless-ci":
+        if config.macos != "tahoe" or config.apple_services or config.no_smbios:
+            issues.append("Headless CI requires Tahoe with the default SMBIOS and Apple services disabled.")
+        if not config.vlan:
+            issues.append("Headless CI requires an explicit VLAN tag on an approved isolated bridge.")
+        if not config.iso_dir:
+            issues.append("Headless CI requires an explicit, private --iso-dir.")
+    if config.installer_path:
+        issues.append("Custom installers lack authentication evidence. Use the managed recovery download.")
+    if config.iso_dir and not re.fullmatch(r"/[A-Za-z0-9/._-]+", config.iso_dir):
+        issues.append("Use an absolute ISO directory with no shell or Proxmox metacharacters.")
+    if ".." in config.iso_dir.split("/") or config.iso_dir == "/":
+        issues.append("Unsafe ISO directory.")
     return issues

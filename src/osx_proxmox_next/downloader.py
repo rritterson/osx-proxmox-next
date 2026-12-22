@@ -1,19 +1,24 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
+import os
+import re
+import tempfile
 import secrets
+import shutil
 import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
-from json import loads as json_loads
 from pathlib import Path
 from collections.abc import Callable
 from typing import Optional
 from urllib.parse import urlparse
 
-from . import __version__
 from .infrastructure import get_proxmox_adapter
+from .recovery_verify import RecoveryVerificationError, verify_image
 
 log = logging.getLogger(__name__)
 
@@ -53,88 +58,16 @@ _RECOVERY_OS_TYPE: dict[str, str] = {
     "tahoe": "latest",
 }
 
-_OSRECOVERY_URL = "http://osrecovery.apple.com/"
-_OSRECOVERY_IMAGE_URL = "http://osrecovery.apple.com/InstallationPayload/RecoveryImage"
+_OSRECOVERY_URL = "https://osrecovery.apple.com/"
+_OSRECOVERY_IMAGE_URL = "https://osrecovery.apple.com/InstallationPayload/RecoveryImage"
 _MLB_ZERO = "00000000000000000"
 
-_GITHUB_API = "https://api.github.com/repos/lucid-fabrics/osx-proxmox-next/releases"
 _CHUNK_SIZE = 65536
 _MAX_RETRIES = 3
 _BACKOFF_SECONDS = [1, 2, 4]
 
 
 _OPENCORE_UNIVERSAL = "opencore-osx-proxmox-vm.iso"
-_ASSETS_TAG = "assets"
-
-# RestrictEvents silences the cosmetic "Memory Modules Misconfigured"
-# notification that macOS shows on every boot with the MacPro7,1 SMBIOS
-# (the real Mac Pro has 12 RAM slots; a VM's flat layout trips the check).
-# It is shipped and configured (revblock=pci via script_renderer.BOOT_ARGS_BASE)
-# but does NOT actually suppress the banner on Sequoia: measured with every
-# precondition met and the notifier still running. See the note there. The kext
-# is kept because it is correct configuration and costs nothing.
-RESTRICTEVENTS_VERSION = "1.1.6"
-RESTRICTEVENTS_ZIP = f"RestrictEvents-{RESTRICTEVENTS_VERSION}-RELEASE.zip"
-RESTRICTEVENTS_URL = (
-    "https://github.com/acidanthera/RestrictEvents/releases/download/"
-    f"{RESTRICTEVENTS_VERSION}/{RESTRICTEVENTS_ZIP}"
-)
-
-
-def download_restrictevents(
-    dest_dir: Path,
-    on_progress: ProgressCallback = None,
-    force: bool = False,
-) -> Path:
-    dest = dest_dir / RESTRICTEVENTS_ZIP
-    if dest.exists() and not force:
-        log.debug("RestrictEvents cache hit: %s", dest)
-        return dest
-    _download_file(RESTRICTEVENTS_URL, dest, on_progress, "restrictevents")
-    return dest
-
-
-def ensure_restrictevents(dest_dir: Path) -> Optional[Path]:
-    """Best-effort RestrictEvents fetch; the fix is cosmetic so failure is non-fatal."""
-    try:
-        return download_restrictevents(dest_dir)
-    except DownloadError as exc:
-        log.warning("RestrictEvents download failed, memory warning fix skipped: %s", exc)
-        return None
-
-
-def download_opencore(
-    macos: str,
-    dest_dir: Path,
-    on_progress: ProgressCallback = None,
-    force: bool = False,
-) -> Path:
-    version = __version__
-    # Try version-specific first, fall back to universal OC image
-    candidates = [f"opencore-{macos}.iso", _OPENCORE_UNIVERSAL]
-    if not force:
-        for name in candidates:
-            dest = dest_dir / name
-            if dest.exists():
-                log.debug("OpenCore cache hit: %s", dest)
-                return dest
-
-    # Check version-tagged release, latest release, then permanent 'assets' tag
-    releases = _fetch_github_releases(version)
-    for release in releases:
-        for name in candidates:
-            url = _find_release_asset(release, name, required=False)
-            if url:
-                dest = dest_dir / name
-                log.debug("Downloading OpenCore %s from %s", name, url)
-                _download_file(url, dest, on_progress, "opencore")
-                return dest
-
-    tags_tried = [r.get("tag_name", "?") for r in releases]
-    raise DownloadError(
-        f"No OpenCore asset found in releases {tags_tried}. "
-        f"Tried: {', '.join(candidates)}"
-    )
 
 
 def download_recovery(
@@ -146,16 +79,10 @@ def download_recovery(
         raise DownloadError(f"No recovery board ID for '{macos}'.")
 
     dest = dest_dir / f"{macos}-recovery.img"
+    dmg_path = dest_dir / f"{macos}-BaseSystem.dmg"
+    chunklist_path = dest_dir / f"{macos}-BaseSystem.chunklist"
     if dest.exists():
-        log.debug("Recovery cache hit: %s", dest)
-        # Images cached by older versions may be unaligned; fix in place so
-        # a stale cache doesn't keep reproducing the QEMU alignment error.
-        # Best-effort: on read-only storage keep the old return-as-is
-        # behavior instead of turning a cache hit into a crash.
-        try:
-            _align_raw_image(dest)
-        except OSError as exc:
-            log.warning("Could not align cached recovery image %s: %s", dest, exc)
+        verify_recovery_cache(dest, dmg_path, chunklist_path)
         return dest
 
     board_id = RECOVERY_BOARD_IDS[macos]
@@ -168,21 +95,57 @@ def download_recovery(
     asset_token = image_info["AT"]
     chunklist_token = image_info["CT"]
 
-    dmg_path = dest_dir / f"{macos}-BaseSystem.dmg"
-    chunklist_path = dest_dir / f"{macos}-BaseSystem.chunklist"
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    def fetch(dmg: Path, chunks: Path) -> None:
+        _download_file_with_token(chunklist_url, chunklist_token, chunks, None, "recovery")
+        _download_file_with_token(image_url, asset_token, dmg, on_progress, "recovery")
 
-    _download_file_with_token(image_url, asset_token, dmg_path, on_progress, "recovery")
-    _download_file_with_token(chunklist_url, chunklist_token, chunklist_path, None, "recovery")
+    return _stage_recovery(dest, dmg_path, chunklist_path, fetch)
 
-    _build_recovery_image(dmg_path, chunklist_path, dest)
 
-    dmg_path.unlink(missing_ok=True)
-    chunklist_path.unlink(missing_ok=True)
+def import_recovery(macos: str, cache: Path, dmg: Path, chunklist: Path) -> Path:
+    if macos not in RECOVERY_BOARD_IDS:
+        raise DownloadError("Unsupported recovery version")
+    for path in (dmg, chunklist):
+        if path.is_symlink() or not path.is_file():
+            raise DownloadError("Provide regular DMG and chunklist files")
 
+    def copy_pair(dmg_out: Path, chunklist_out: Path) -> None:
+        shutil.copyfile(dmg, dmg_out)
+        shutil.copyfile(chunklist, chunklist_out)
+
+    return _stage_recovery(cache / f"{macos}-recovery.img", cache / f"{macos}-BaseSystem.dmg",
+                           cache / f"{macos}-BaseSystem.chunklist", copy_pair)
+
+
+def _stage_recovery(dest: Path, dmg_path: Path, chunklist_path: Path,
+                    prepare: Callable[[Path, Path], None]) -> Path:
+    with tempfile.TemporaryDirectory(prefix=".recovery-", dir=dest.parent) as name:
+        stage = Path(name)
+        dmg_tmp, chunklist_tmp, raw_tmp = (stage / path.name for path in (dmg_path, chunklist_path, dest))
+        prepare(dmg_tmp, chunklist_tmp)
+        _build_recovery_image(dmg_tmp, chunklist_tmp, raw_tmp)
+        receipt = raw_tmp.with_name(raw_tmp.name + ".verified.json")
+        targets = (dmg_path, chunklist_path, dest.parent / receipt.name, dest)
+        published = []
+        try:
+            for src, target in zip((dmg_tmp, chunklist_tmp, receipt, raw_tmp), targets):
+                os.link(src, target)
+                published.append(target)
+        except OSError as exc:
+            for target in published:
+                target.unlink()
+            raise DownloadError("Recovery cache already exists or cannot be written") from exc
     return dest
 
 
-def _build_recovery_image(dmg_path: Path, _chunklist_path: Path, dest: Path) -> None:
+def _build_recovery_image(dmg_path: Path, chunklist_path: Path, dest: Path) -> None:
+    try:
+        evidence = verify_image(dmg_path, chunklist_path)
+    except (OSError, RecoveryVerificationError) as exc:
+        raise DownloadError(f"Apple recovery authentication failed: {exc}") from exc
+    if dest.exists() or dest.is_symlink():
+        raise DownloadError("Refusing to overwrite recovery image")
     adapter = get_proxmox_adapter()
     result = adapter.run(["dmg2img", str(dmg_path), str(dest)])
     if not result.ok:
@@ -199,7 +162,30 @@ def _build_recovery_image(dmg_path: Path, _chunklist_path: Path, dest: Path) -> 
     try:
         _align_raw_image(dest)
     except OSError as exc:
+        dest.unlink(missing_ok=True)
         raise DownloadError(f"Failed to align recovery image: {exc}") from exc
+    evidence["raw_sha256"] = file_sha256(dest)
+    dest.with_name(dest.name + ".verified.json").write_text(json.dumps(evidence, sort_keys=True))
+
+
+def file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for block in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def verify_recovery_cache(raw: Path, dmg: Path, chunklist: Path) -> dict:
+    try:
+        evidence = verify_image(dmg, chunklist)
+        receipt = json.loads(raw.with_name(raw.name + ".verified.json").read_text())
+        evidence["raw_sha256"] = file_sha256(raw)
+        if receipt != evidence:
+            raise DownloadError("Recovery cache integrity mismatch")
+        return evidence
+    except (OSError, ValueError) as exc:
+        raise DownloadError("Recovery cache lacks valid authentication evidence; quarantine and download again") from exc
 
 
 def _align_raw_image(path: Path, alignment: int = _RAW_IMAGE_ALIGNMENT) -> None:
@@ -216,48 +202,6 @@ def _align_raw_image(path: Path, alignment: int = _RAW_IMAGE_ALIGNMENT) -> None:
             f.truncate(aligned)
 
 
-def _fetch_github_releases(version: str) -> list[dict]:
-    """Return a list of releases to search for assets, in priority order.
-
-    Order: version-tagged → latest → permanent 'assets' tag.
-    """
-    releases: list[dict] = []
-    seen_tags: set[str] = set()
-
-    for url in (
-        f"{_GITHUB_API}/tags/v{version}",
-        f"{_GITHUB_API}/latest",
-        f"{_GITHUB_API}/tags/{_ASSETS_TAG}",
-    ):
-        try:
-            data = _http_get_json(url)
-            tag = data.get("tag_name", "")
-            if tag and tag not in seen_tags:
-                seen_tags.add(tag)
-                releases.append(data)
-        except (urllib.error.HTTPError, DownloadError) as exc:
-            log.debug("Release fetch failed for %s: %s", url, exc)
-
-    if not releases:
-        raise DownloadError(
-            f"Could not fetch any GitHub release (tried v{version}, latest, {_ASSETS_TAG})."
-        )
-    return releases
-
-
-def _find_release_asset(release: dict, asset_name: str, *, required: bool = True) -> str:
-    for asset in release.get("assets", []):
-        if asset.get("name") == asset_name:
-            url = asset.get("browser_download_url", "")
-            if url:
-                return url
-    if required:
-        raise DownloadError(
-            f"Asset '{asset_name}' not found in release '{release.get('tag_name', '?')}'."
-        )
-    return ""
-
-
 def _generate_id(length: int) -> str:
     return secrets.token_hex(length // 2).upper()
 
@@ -270,11 +214,11 @@ def _get_recovery_session() -> str:
     }
     req = urllib.request.Request(_OSRECOVERY_URL, headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with _open_https(req, 15, apple=True) as resp:
             for key, value in resp.headers.items():
                 if key.lower() == "set-cookie":
                     for part in value.split("; "):
-                        if part.startswith("session="):
+                        if re.fullmatch(r"session=[A-Za-z0-9._~+/=:%-]+", part):
                             return part
     except (OSError, urllib.error.URLError) as exc:
         raise DownloadError(f"Failed to get recovery session: {exc}") from exc
@@ -302,15 +246,20 @@ def _get_recovery_image_info(
     body = "\n".join(f"{k}={v}" for k, v in post_data.items()).encode()
     req = urllib.request.Request(_OSRECOVERY_IMAGE_URL, data=body, headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            output = resp.read().decode("utf-8")
-    except (OSError, urllib.error.URLError) as exc:
-        raise DownloadError(f"Failed to get recovery image info: {exc}") from exc
+        with _open_https(req, 30, apple=True) as resp:
+            response = resp.read(65537)
+            if len(response) > 65536:
+                raise DownloadError("Oversized Apple recovery response")
+            output = response.decode("utf-8")
+    except (OSError, UnicodeError) as exc:
+        raise DownloadError("Failed to get recovery image info") from exc
 
     info: dict[str, str] = {}
-    for line in output.split("\n"):
+    for line in output.splitlines():
         if ": " in line:
             key, value = line.split(": ", 1)
+            if key in info:
+                raise DownloadError("Duplicate recovery metadata key")
             info[key] = value
 
     for required_key in ("AU", "AT", "CU", "CT"):
@@ -318,7 +267,45 @@ def _get_recovery_image_info(
             raise DownloadError(
                 f"Missing key '{required_key}' in Apple recovery response."
             )
+    for key in ("AU", "CU"):
+        try:
+            parsed = urlparse(info[key])
+            host = parsed.hostname or ""
+            port = parsed.port
+        except ValueError as exc:
+            raise DownloadError("Malformed recovery artifact URL") from exc
+        if (parsed.scheme not in ("http", "https") or parsed.username or parsed.password
+                or port not in (None, 80, 443) or not _apple_host(host) or not parsed.path.startswith("/")
+                or parsed.fragment):
+            raise DownloadError("Recovery artifact URL is not an Apple endpoint")
+        info[key] = parsed._replace(scheme="https", netloc=host).geturl()
+    if any(not re.fullmatch(r"[A-Za-z0-9._~+/=:%-]+", info[k]) for k in ("AT", "CT")):
+        raise DownloadError("Invalid recovery asset token")
     return info
+
+
+def _apple_host(host: str) -> bool:
+    return host.endswith((".apple.com", ".cdn-apple.com")) and bool(re.fullmatch(r"[a-z0-9.-]+", host))
+
+
+class _SafeRedirect(urllib.request.HTTPRedirectHandler):
+    def __init__(self, apple: bool):
+        self.apple = apple
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        target = urlparse(newurl)
+        source = urlparse(req.full_url)
+        if (target.scheme != "https" or target.username or target.password
+                or (self.apple and target.netloc != source.netloc)):
+            raise DownloadError("Refusing an insecure or cross-origin credentialed redirect")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _open_https(req: urllib.request.Request, timeout: int, *, apple: bool = False):
+    target = urlparse(req.full_url)
+    if target.scheme != "https" or target.username or target.password or (apple and not _apple_host(target.hostname or "")):
+        raise DownloadError("Refusing an untrusted download endpoint")
+    return urllib.request.build_opener(_SafeRedirect(apple)).open(req, timeout=timeout)
 
 
 def _retry_download(
@@ -329,23 +316,29 @@ def _retry_download(
     extra_headers: dict[str, str] | None = None,
 ) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
-    part_path = dest.parent / (dest.name + ".part")
+    if dest.is_symlink():
+        raise DownloadError("Refusing symlink download destination")
+    fd, name = tempfile.mkstemp(prefix=".download-", suffix=dest.suffix, dir=dest.parent)
+    os.close(fd)
+    part_path = Path(name)
 
     last_error: Exception | None = None
-    for attempt in range(_MAX_RETRIES):
-        try:
-            _do_download(url, part_path, on_progress, phase, extra_headers=extra_headers)
-            part_path.rename(dest)
-            return
-        except (OSError, urllib.error.URLError) as exc:
-            last_error = exc
-            log.debug("Download attempt %d/%d failed for %s: %s", attempt + 1, _MAX_RETRIES, url, exc)
-            if part_path.exists():
-                part_path.unlink()
-            if attempt < _MAX_RETRIES - 1:
-                time.sleep(_BACKOFF_SECONDS[attempt])
-
-    raise DownloadError(f"Download failed after {_MAX_RETRIES} attempts: {last_error}")
+    try:
+        for attempt in range(_MAX_RETRIES):
+            try:
+                _do_download(url, part_path, on_progress, phase, extra_headers=extra_headers)
+                os.link(part_path, dest)
+                return
+            except FileExistsError as exc:
+                raise DownloadError("Refusing to overwrite an existing artifact") from exc
+            except OSError as exc:
+                last_error = exc
+                log.debug("Download attempt %d/%d failed (%s)", attempt + 1, _MAX_RETRIES, type(exc).__name__)
+                if attempt < _MAX_RETRIES - 1:
+                    time.sleep(_BACKOFF_SECONDS[attempt])
+        raise DownloadError(f"Download failed after {_MAX_RETRIES} attempts") from last_error
+    finally:
+        part_path.unlink(missing_ok=True)
 
 
 def _download_file_with_token(
@@ -383,8 +376,14 @@ def _do_download(
 ) -> None:
     headers = extra_headers or {"User-Agent": "osx-proxmox-next"}
     req = urllib.request.Request(url, headers=headers)
-    with urllib.request.urlopen(req, timeout=60) as resp:
-        total = int(resp.headers.get("Content-Length", 0))
+    with _open_https(req, 60, apple=extra_headers is not None) as resp:
+        try:
+            total = int(resp.headers.get("Content-Length", 0))
+        except ValueError as exc:
+            raise DownloadError("Invalid artifact length") from exc
+        max_bytes = 36 * 1024 * 1024 if dest.name.endswith(".chunklist") else 4 * 1024**3
+        if not 0 <= total <= max_bytes:
+            raise DownloadError("Invalid artifact length")
         downloaded = 0
         with open(dest, "wb") as f:
             while True:
@@ -393,6 +392,8 @@ def _do_download(
                     break
                 f.write(chunk)
                 downloaded += len(chunk)
+                if downloaded > max_bytes:
+                    raise DownloadError("Download exceeds size limit")
                 if on_progress:
                     on_progress(DownloadProgress(
                         downloaded=downloaded,
@@ -400,11 +401,5 @@ def _do_download(
                         phase=phase,
                     ))
 
-
-def _http_get_json(url: str) -> dict:
-    req = urllib.request.Request(url, headers={
-        "User-Agent": "osx-proxmox-next",
-        "Accept": "application/vnd.github+json",
-    })
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        return json_loads(resp.read())
+        if total and downloaded != total:
+            raise OSError("Incomplete artifact download")

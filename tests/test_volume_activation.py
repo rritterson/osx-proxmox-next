@@ -73,9 +73,9 @@ def test_the_generated_snippet_activates_an_lv_and_fails_with_the_real_error(tmp
     assert res.stdout.strip() == "go" and "lvchange" not in log_of(env)
 
 
-def test_the_opencore_mount_script_activates_the_disk_before_the_loop_device():
+def test_the_opencore_mount_script_activates_local_lvm_before_staging():
     script = planner.mount_oc_disk_script("105")
-    assert script.index("lvchange -ay -K") < script.index("losetup -fP")
+    assert script.index("lvchange -ay -K") < script.index("qemu-img convert")
 
 
 def test_the_bash_helper_does_the_same_and_every_path_lookup_uses_it(tmp_path):
@@ -89,4 +89,5 @@ def test_the_bash_helper_does_the_same_and_every_path_lookup_uses_it(tmp_path):
     env = stubs(tmp_path / "bad", lvchange=1)
     res = run_bash(STUBS + func + '\npve_vol_path "z:v"', env)
     assert res.returncode != 0 and "could not activate" in res.stderr
-    assert 'pvesm path "$vol"' not in BASH and 'pvesm path "$ref"' not in BASH and 'pvesm path "$payload_ref"' not in BASH
+    assert 'pvesm path "$vol"' not in BASH and 'pvesm path "$payload_ref"' not in BASH
+    assert BASH.count('pvesm path "$ref"') == 1

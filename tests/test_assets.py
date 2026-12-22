@@ -403,7 +403,15 @@ def test_opencore_stale_only_for_unstamped_universal_image(tmp_path: Path) -> No
     universal.write_bytes(b"prebuilt")
     assert assets_module._opencore_stale(universal) is True
     ocb.stamp_path(universal).write_text(ocb.pins_stamp())
+    assert assets_module._opencore_stale(universal) is True
+    import json
+    receipt_path = universal.with_name(universal.name + ".sha256.json")
+    receipt = ocb.image_receipt(universal)
+    receipt_path.write_text(json.dumps(receipt))
     assert assets_module._opencore_stale(universal) is False
+    receipt["recipe_sha256"] = "0" * 64
+    receipt_path.write_text(json.dumps(receipt))
+    assert assets_module._opencore_stale(universal) is True
     user_image = tmp_path / "opencore-sequoia.iso"
     user_image.write_bytes(b"mine")
     assert assets_module._opencore_stale(user_image) is False

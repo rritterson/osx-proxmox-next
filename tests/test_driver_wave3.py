@@ -273,7 +273,7 @@ def test_every_run_that_starts_the_mac_says_so(tmp_path, rec):
 @pytest.mark.parametrize("release", sorted(SUPPORTED_MACOS))
 def test_a_mac_made_by_this_tool_says_its_release_whatever_it_is_called(release):
     cfg = VmConfig(vmid=980, name="drvtest-980", macos=release, cores=4, memory_mb=8192, disk_gb=64, bridge="vmbr0", storage="local-lvm")
-    create = build_plan(cfg)[0 if SUPPORTED_MACOS[release]["channel"] != "preview" else 1].argv
+    create = next(step.argv for step in build_plan(cfg) if step.argv[:2] == ["qm", "create"])
     assert create[:3] == ["qm", "create", "980"]
     vm = {create[i][2:]: create[i + 1] for i in range(3, len(create) - 1) if create[i].startswith("--")}
     assert vm["name"] == "drvtest-980"                           # the name does not say it

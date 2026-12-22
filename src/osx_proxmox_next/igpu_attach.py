@@ -79,7 +79,7 @@ def oc_igpu_script(vid: str, action: str, wex_zip: Path | None = None, amfi_zip:
                f"IGPU_AMFI_ZIP={shquote(str(amfi_zip))} IGPU_AMFI_SHA256={amfi_sha or _sha(amfi_zip)} ")
     return (
         mount_oc_disk_script(vid)
-        + f"{env}python3 - \"$OC_MNT/EFI/OC\" {action} <<'{_PYEOF}' && sync\n"
+        + f"{env}python3 -I - \"$OC_MNT/EFI/OC\" {action} <<'{_PYEOF}' && oc_commit\n"
         + source
         + ("" if source.endswith("\n") else "\n")
         + f"{_PYEOF}\n"

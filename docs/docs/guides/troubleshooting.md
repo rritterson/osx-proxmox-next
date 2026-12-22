@@ -102,23 +102,16 @@ Run this as soon as the installer reboots the VM for the first time, not only on
 osx-next-cli post-install --vmid <id> --execute
 ```
 
-Installed with the bash script? Stop the VM and run the same step from it:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/lucid-fabrics/osx-proxmox-next/main/scripts/bash/osx-proxmox-next.sh -o /tmp/osx-proxmox-next.sh && bash /tmp/osx-proxmox-next.sh post-install <id>
-```
-
 It detaches the recovery disk, sets boot order `ide0;virtio0`, and restores the picker's 15 second auto-boot. Until you run it, the picker waits on every reboot with recovery listed ahead of the installer, so the install only resumes if you pick the right entry by hand each time. If macOS is already installed and every boot still stops at the picker until you press return, this is the step that was skipped.
 
 ## MSR Kernel Panics
 
-If macOS panics with MSR-related errors, ensure the host has:
-
-```bash
-echo "options kvm ignore_msrs=Y" > /etc/modprobe.d/kvm.conf
-```
-
-Then reboot the Proxmox host.
+If macOS reports unsupported MSRs, record the current setting with the
+read-only `osx-next-cli preflight` check. Changing it affects every VM on
+the node. Review the temporary and persistent options with the administrator
+before any change. See the
+[installation guide](https://github.com/rritterson/osx-proxmox-next/blob/main/security/INSTALL.md#kvm-settings-and-guest-security)
+for the approval and rollback procedure.
 
 ## Getting Help
 

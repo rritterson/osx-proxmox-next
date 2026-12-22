@@ -187,7 +187,7 @@ def test_oc_patch_script_shape():
     script = nullmoth.oc_patch_script("100", "attach", ZIP)
     assert "AMFIPASS_ZIP=/cache/AMFIPass-v1.4.1-RELEASE.zip AMFIPASS_SHA256=" in script and " python3 -" in script
     assert script.rstrip().endswith("NULLMOTH_PY")
-    assert "ide0" in script and "attach <<'NULLMOTH_PY' && sync" in script
+    assert "ide0" in script and "attach <<'NULLMOTH_PY' && oc_commit" in script
     assert "AMFIPASS_ZIP=" not in nullmoth.oc_patch_script("100", "detach")
 
 

@@ -5,27 +5,9 @@ title: Installation
 
 # Installation
 
-Two ways to install OSX Proxmox Next on your Proxmox host. All commands run as root on the Proxmox node.
-
-## Method 1: One-Liner Script (Recommended)
-
-The fastest way to get started. Clones the repo, sets up a Python virtual environment, and opens the terminal interface (the TUI):
-
-```bash
-bash -c "$(curl -fsSL https://raw.githubusercontent.com/lucid-fabrics/osx-proxmox-next/main/install.sh)"
-```
-
-This handles all dependencies automatically.
-
-## Method 2: Minimal Bash Script (No Python)
-
-A standalone bash script with the same VM creation logic, using whiptail menus instead of the Python TUI:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/lucid-fabrics/osx-proxmox-next/main/scripts/bash/osx-proxmox-next.sh -o /tmp/osx-proxmox-next.sh && bash /tmp/osx-proxmox-next.sh
-```
-
-No Python or virtual environment needed.
+Download and inspect an approved Git commit before running the bootstrap.
+Follow the [pinned installation and rollback guide](https://github.com/rritterson/osx-proxmox-next/blob/main/security/INSTALL.md)
+for the exact procedure. The standalone Bash path refuses new VM creation.
 
 ## Entry Points
 
@@ -38,7 +20,7 @@ After installation, two commands are available:
 
 ## Verifying Installation
 
-After installing via Method 1, confirm both entry points are available:
+Run the commands from the installed revision’s `venv/bin` directory:
 
 ```bash
 # Open the TUI

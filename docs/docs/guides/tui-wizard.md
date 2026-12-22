@@ -5,13 +5,8 @@ title: The TUI
 
 # The TUI
 
-`osx-next` opens a terminal interface built around your Macs. It starts on a gallery of the macOS VMs on the host, and every other screen is one key away. Launch it by running the install script on your Proxmox host:
-
-```bash
-bash -c "$(curl -fsSL https://raw.githubusercontent.com/lucid-fabrics/osx-proxmox-next/main/install.sh)"
-```
-
-After the first install you can open it again with `osx-next`.
+`osx-next` opens a terminal interface built around your Macs. It starts on a gallery of the macOS VMs on the host, and every other screen is one key away. Follow [Installation](../getting-started/installation.md), then run
+`osx-next` from the selected release’s `venv/bin` directory.
 
 ## Keys
 
@@ -123,7 +118,7 @@ Press `h` on Home to see the state of the host. Failing checks come first, each 
 | Root access | Running as root on Proxmox |
 | Dependencies | Required packages installed |
 | TSC flags | `constant_tsc` and `nonstop_tsc` for clock stability |
-| `ignore_msrs` | Set in `/etc/modprobe.d/kvm.conf` and live in sysfs |
+| `ignore_msrs` | Reads the live value and reports the persistent setting for administrator review |
 
 Where a safe fix exists, `f` shows the exact commands, asks for confirmation, runs them with live output and checks again. Checks without a safe fix only explain the problem. `r` checks again.
 

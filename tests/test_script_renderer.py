@@ -509,31 +509,14 @@ def _oc_script() -> str:
     )
 
 
-def test_build_oc_disk_script_injects_restrictevents() -> None:
-    result = _oc_script()
-    assert "RestrictEvents.kext" in result
-    assert "RestrictEvents-1.1.6-RELEASE.zip" in result
 
 
-def test_build_oc_disk_script_restrictevents_zip_next_to_iso() -> None:
-    result = _oc_script()
-    assert "/iso/RestrictEvents-1.1.6-RELEASE.zip" in result
 
 
-def test_build_oc_disk_script_restrictevents_curl_fallback() -> None:
-    result = _oc_script()
-    assert "curl -fsSL" in result
-    assert "github.com/acidanthera/RestrictEvents/releases/download" in result
 
 
-def test_build_oc_disk_script_restrictevents_failure_is_non_fatal() -> None:
-    result = _oc_script()
-    assert "memory warning fix skipped" in result
 
 
-def test_build_oc_disk_script_injection_runs_before_plist_patch() -> None:
-    result = _oc_script()
-    assert result.index("RE_ZIP") < result.index("plistlib")
 
 
 def test_plist_patch_script_registers_restrictevents_kext() -> None:
@@ -598,11 +581,9 @@ def test_build_oc_disk_script_guards_missing_iso() -> None:
     assert "osx-next-cli download --macos sequoia" in result
 
 
-def test_build_oc_disk_script_restrictevents_fragment_is_brace_group() -> None:
-    """The RestrictEvents fragment uses ';' separators internally; without a
-    surrounding brace group those break out of the '&&' chain, so an earlier
-    failure (e.g. missing ISO) still ran curl with RE_ZIP unset and produced
-    the misleading "curl: option -o: blank argument" error."""
-    result = _oc_script()
-    assert "{ export RE_ZIP=" in result
-    assert "fi; } && " in result
+
+def test_planner_uses_restrictevents_from_the_verified_opencore_tree():
+    script = _build_oc_disk_script(Path("/tmp/opencore.iso"), Path("/tmp/recovery.img"), Path("/tmp/disk.img"), "tahoe")
+    assert "RestrictEvents.kext" in script
+    assert "curl" not in script
+    assert "extractall" not in script

@@ -18,7 +18,8 @@ from osx_proxmox_next.driver_targets import Target
 
 REPO = Path(__file__).resolve().parent.parent
 BASH = (REPO / "scripts/bash/osx-proxmox-next.sh").read_text()
-BLOCK = BASH[BASH.index("# ── Vendor-neutral GPU helpers begin ──"):BASH.index("# ── GPU walkthrough end ──")]
+OC_HELPER = (REPO / "src/osx_proxmox_next/data/oc_disk.sh").read_text()
+BLOCK = OC_HELPER + BASH[BASH.index("# ── Vendor-neutral GPU helpers begin ──"):BASH.index("# ── GPU walkthrough end ──")]
 DRIVER = BASH[BASH.index("# ── Driver update begin ──"):BASH.index("# ── Driver update end ──")]
 STUBS = ("BOLD='';CL='';CROSS='';INFO='';YW='';RD='';GN='';BFR='';CM='';TAB='';HOLD='';"
          "msg_ok(){ echo \"OK: $1\"; }; msg_error(){ echo \"ERR: $1\"; }; msg_info(){ echo \"INFO: $1\"; };\n")
@@ -561,8 +562,9 @@ def test_bash_refuses_a_release_name_that_is_not_one_and_the_oc_disk_of_a_runnin
     res = host.run("driver_oc_kext 109 versions Lilu.kext\n", expect=1)
     assert res.stderr.strip() == engine.REFUSE_NOT_STOPPED and not [c for c in host.calls() if c.startswith(("losetup",))]
     body = DRIVER[DRIVER.index("function driver_oc_kext()"):DRIVER.index("# ── the lock")]
-    assert "umount -l" in body and "EXIT" in body and "INT TERM" in body and "-o ro" in body and "python3 -I -" in body
-    assert body.index("trap '") < body.index("losetup -fP")                  # the trap is set before the loop device exists
+    assert "trap oc_cleanup EXIT" in body and "INT TERM" in body
+    assert "versions|marker) mode=ro" in body and "python3 -I -" in body
+    assert body.index("trap oc_cleanup") < body.index('oc_open "$vmid"')
 
 
 def test_undoing_the_card_setup_forgets_the_driver_record_in_both_twins():

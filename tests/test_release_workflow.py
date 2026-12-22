@@ -42,6 +42,16 @@ def test_the_release_job_only_runs_on_a_push():
     assert "  release:\n    if: github.event_name == 'push'\n" in workflow()
 
 
+def test_release_dependency_install_is_locked_and_runs_without_write_credentials():
+    text = workflow()
+    validation, publishing = text.split("\n  release:\n", 1)
+    assert "\npermissions:\n  contents: read\n" in validation
+    assert "persist-credentials: false" in validation
+    assert "--require-hashes -r requirements-build.lock -r requirements-test.lock" in validation
+    assert publishing.count("needs: validate") == publishing.count("contents: write") == 2
+    assert "pip install" not in publishing and "pytest" not in publishing
+
+
 def test_the_dispatch_inputs_reach_the_shell_through_env_only():
     text = workflow()
     for block in run_blocks(text):

@@ -41,7 +41,7 @@ def kext_script(vid: str, calls: list[list[str]]) -> str:
                        for call in calls)
     return (mount_oc_disk_script(vid, ro=all(c[0] in ("versions", "marker") for c in calls), require_stopped=True)
             + f"{_SRC_VAR}=$(cat <<'{_EOF}'\n{source}{'' if source.endswith(chr(10)) else chr(10)}{_EOF}\n) && "
-            + body + " && sync\n")
+            + body + " && oc_commit\n")
 
 
 def _run(pve: ProxmoxAdapter, vmid: int, calls: list[list[str]]):

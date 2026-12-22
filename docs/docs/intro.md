@@ -6,11 +6,9 @@ sidebar_position: 1
 
 Running macOS on Proxmox shouldn't require a weekend of trial and error. No more hunting for the right OpenCore build, hand-crafting QEMU args, or guessing why your VM won't boot.
 
-**OSX Proxmox Next** takes you from a fresh Proxmox node to a running macOS VM in under 10 minutes. One command, a few choices, and you're done.
-
-```bash
-bash -c "$(curl -fsSL https://raw.githubusercontent.com/lucid-fabrics/osx-proxmox-next/main/install.sh)"
-```
+**OSX Proxmox Next** prepares a macOS VM using reviewed installer source,
+pinned OpenCore components and authenticated Apple recovery media.
+See [Installation](getting-started/installation.md) for the current procedure.
 
 ## What it does for you
 

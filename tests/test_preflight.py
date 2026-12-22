@@ -129,8 +129,9 @@ def test_check_ignore_msrs_conf_set_but_module_stale(tmp_path):
     kvm_conf, sysfs = _msrs_paths(tmp_path, "options kvm ignore_msrs=Y\n", "N\n")
     check = preflight._check_ignore_msrs(kvm_conf=kvm_conf, sysfs_path=sysfs)
     assert check.ok is False
-    assert "has not picked it up" in check.details
-    assert "echo Y > /sys/module/kvm/parameters/ignore_msrs" in check.details
+    assert "ignore_msrs=N" in check.details
+    assert "setting: True" in check.details
+    assert check.fix == ()
 
 
 def test_check_ignore_msrs_missing(tmp_path):
@@ -141,8 +142,8 @@ def test_check_ignore_msrs_missing(tmp_path):
     )
     assert check.name == "KVM ignore_msrs"
     assert check.ok is False
-    assert "ignore_msrs=Y" in check.details
-    assert "echo Y > /sys/module/kvm/parameters/ignore_msrs" in check.details
+    assert "ignore_msrs=unavailable" in check.details
+    assert check.fix == ()
 
 
 def test_check_ignore_msrs_present_but_wrong_value(tmp_path):

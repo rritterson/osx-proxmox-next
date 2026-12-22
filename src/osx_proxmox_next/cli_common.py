@@ -11,21 +11,22 @@ from pathlib import Path
 from .assets import required_assets, suggested_fetch_commands
 from .defaults import detect_cpu_info, detect_iso_storage, detect_net_model
 from .domain import VmConfig, validate_config
-from .downloader import ensure_restrictevents
 from .services import run_download_worker
 
 
 def config_from_args(args: argparse.Namespace) -> VmConfig:
+    profile = getattr(args, "profile", "standard")
     return VmConfig(
         vmid=args.vmid,
         name=args.name,
-        macos=args.macos,
-        cores=args.cores,
-        memory_mb=args.memory,
-        disk_gb=args.disk,
+        macos=args.macos or ("tahoe" if profile == "headless-ci" else ""),
+        cores=args.cores if args.cores is not None else (4 if profile == "headless-ci" else 0),
+        memory_mb=args.memory if args.memory is not None else (8192 if profile == "headless-ci" else 0),
+        disk_gb=args.disk if args.disk is not None else (100 if profile == "headless-ci" else 0),
         bridge=args.bridge,
         vlan=getattr(args, "vlan", 0) or 0,
         storage=args.storage,
+        profile=profile,
         installer_path=args.installer_path or "",
         smbios_serial=args.smbios_serial or "",
         smbios_uuid=args.smbios_uuid or "",
@@ -45,9 +46,6 @@ def auto_download_missing(config: VmConfig, dest_dir: Path) -> None:
     assets = required_assets(config)
     missing = [a for a in assets if (not a.ok or a.stale) and a.downloadable]
     if not missing:
-        # ISO may be cached from an older version; still make sure the
-        # RestrictEvents kext zip is available for the OpenCore disk build.
-        ensure_restrictevents(dest_dir)
         return
 
     config_with_dir = config if config.iso_dir else \

@@ -142,25 +142,12 @@ osx-proxmox-next replaces all of it with one screen that runs on your Proxmox ho
 
 ## 🚀 Quick Start
 
-Run this on your Proxmox 9 host as root:
+Use the [reviewed, revision-pinned bootstrap](security/INSTALL.md). It
+includes the headless Tahoe profile, the artifact verification model and
+separate approval gates for production host operations.
 
-```bash
-bash -c "$(curl -fsSL https://raw.githubusercontent.com/lucid-fabrics/osx-proxmox-next/main/install.sh)"
-```
-
-This clones the repo, sets up a Python venv, and launches the TUI.
-
-> Built solo and maintained in my free time. If it saves you an afternoon of `qm` commands, [a coffee helps](https://ko-fi.com/s/84fe857595) or a [coffee on BMC](https://buymeacoffee.com/lucidfabrics). ☕
-
-### 🐚 Bash Alternative
-
-Prefer a standalone bash script with no Python dependency?
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/lucid-fabrics/osx-proxmox-next/main/scripts/bash/osx-proxmox-next.sh -o /tmp/osx-proxmox-next.sh && bash /tmp/osx-proxmox-next.sh
-```
-
-Same VM creation logic (OpenCore + osrecovery + SMBIOS), whiptail menus, no venv needed. The advanced settings include the same **Unattended install (BETA)** toggle as the TUI.
+The standalone Bash installer now refuses new VM creation. Use the existing
+Python planner for installations on this branch.
 
 ### 🪄 TUI Walkthrough
 
@@ -169,7 +156,7 @@ Same VM creation logic (OpenCore + osrecovery + SMBIOS), whiptail menus, no venv
 | **Your Macs** | Opens on your macOS VMs as cards with a live picture of each screen. Keys: `enter` open, `s` start or stop, `e` edit, `g` graphics card, `d` remove, `n` new Mac, `h` host check, `v` cards or list, `?` help, `q` quit |
 | **New Mac** | One screen, prefilled from the host: macOS version, name, size (Light, Balanced, Heavy, Custom), storage, install mode, Apple ID. Left and right change a choice, up and down move between rows, `enter` creates the Mac. Everything else (VLAN, CPU model, NIC, installer path, UUID) is under **More** |
 | **Build** | One timeline: Check this host, Download macOS, Rehearse every step (nothing on the host changes before it passes), Create VM, Install macOS. The VM's live screen sits beside it. `l` shows the full log, `z` zooms the screen |
-| **Host check** | Failing checks first, each with one plain sentence on why it matters. Where there is a safe fix (KVM `ignore_msrs`, a missing apt package) `f` shows the exact commands and runs them after you confirm |
+| **Host check** | Failing checks first, each with one plain sentence on why it matters. Where there is a reviewed package fix `f` shows the exact commands and runs them after you confirm |
 | **Graphics card (BETA)** | Choose the card and the Mac, approve the whole plan once, restart once, confirm it works. `p` lists every change, `u` puts everything back |
 | **🤖 Unattended (BETA)** | Optional: drives the whole macOS install automatically - erases the new disk, runs the installer, handles every reboot - until Setup Assistant |
 
@@ -179,7 +166,7 @@ Hands-off is the default value of the **Install** row; choose **Manual** to fini
 
 ### 🤖 Unattended Install (BETA)
 
-Leave **Install** on **Hands-off** on the New Mac screen (or answer yes in the bash script's advanced settings) and the tool finishes the whole macOS install by itself: it boots recovery, **erases the new VM disk**, runs `startosinstall`, and answers the boot picker across every reboot. Thirty to sixty minutes later the VM is sitting at Setup Assistant. It works by watching the VM console (`qm screendump` frame sizes) and typing (`qm sendkey`), so it needs nothing extra installed.
+Leave **Install** on **Hands-off** on the New Mac screen and the tool finishes the whole macOS install by itself: it boots recovery, **erases the new VM disk**, runs `startosinstall`, and answers the boot picker across every reboot. Thirty to sixty minutes later the VM is sitting at Setup Assistant. It works by watching the VM console (`qm screendump` frame sizes) and typing (`qm sendkey`), so it needs nothing extra installed.
 
 ```bash
 # CLI flavour: run right after apply --execute, while the VM shows the boot picker

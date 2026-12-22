@@ -5,11 +5,13 @@ values that reach a shell are passed as positional arguments, never spliced into
 
 from __future__ import annotations
 
+import sys
+
 from .arm64 import (
     ARM64_TAG,
     KEY_DIR,
     DEBIAN_IMAGE_URL,
-    DEBIAN_SUMS_URL,
+    DEBIAN_IMAGE_SHA512,
     MAX_VMID,
     MIN_VMID,
     RUNNER_USER,
@@ -26,23 +28,28 @@ IMAGE_DIR = "/var/lib/vz/template/osx-next-arm64"
 SNIPPET_DIR = "/var/lib/vz/snippets"
 _SNIPPET_STORAGE = "local"
 
-_FETCH_IMAGE = """\
+_FETCH_IMAGE = r"""
 set -euo pipefail
-url=$1; sums=$2; dest=$3; name=$(basename "$url")
-sha512() { if command -v sha512sum >/dev/null 2>&1; then sha512sum "$@"; else shasum -a 512 "$@"; fi; }
-want=$(curl -fsSL --retry 3 "$sums" | awk -v n="$name" '$2 == n { print $1 }')
-[ -n "$want" ] || { echo "no checksum for $name in $sums" >&2; exit 1; }
-# "latest" moves: a cached image that no longer matches the published checksum is replaced, never used
-if [ -s "$dest" ] && ! echo "$want  $dest" | sha512 -c --status -; then
-  echo "the cached $name is out of date, downloading it again"
-  rm -f "$dest"
+url=$1; want=$2; dest=$3
+umask 077
+"$4" -I -c 'from pathlib import Path
+import sys
+from osx_proxmox_next.install_guard import trusted_directory, trusted_file
+p = Path(sys.argv[1])
+trusted_directory(p.parent)
+if p.exists() or p.is_symlink():
+    trusted_file(p)
+' "$dest"
+verify() { printf '%s  %s\n' "$want" "$1" | sha512sum --check --status -; }
+if [ -e "$dest" ]; then
+  verify "$dest" || { echo "Cached Debian image disagrees with the reviewed digest; quarantine it and retry" >&2; exit 1; }
+else
+  tmp=$(mktemp -d "$(dirname -- "$dest")/.debian.XXXXXXXX")
+  trap 'rm -rf -- "$tmp"' EXIT
+  curl --proto '=https' --proto-redir '=https' -fL --retry 3 -o "$tmp/image.qcow2" -- "$url"
+  verify "$tmp/image.qcow2" || { echo "Downloaded Debian image disagrees with the reviewed digest" >&2; exit 1; }
+  ln -- "$tmp/image.qcow2" "$dest"
 fi
-if [ ! -s "$dest" ]; then
-  rm -f "$dest.part"
-  curl -fL --retry 3 -o "$dest.part" "$url"
-  mv "$dest.part" "$dest"
-fi
-echo "$want  $dest" | sha512 -c -
 """
 
 _CHECK_TAG = """\
@@ -61,7 +68,7 @@ mkdir -p "$(dirname "$priv")"; chmod 700 "$(dirname "$priv")"
 chmod 600 "$out"
 """
 
-_UPLOAD = """\
+_UPLOAD = r"""
 set -euo pipefail
 vmid=$1; key=$2; ipsw=$3; bundle=$4; ramdisk=$5; ambrosia=$6; cache=$7; aux=$8; kdk=$9; template=${10}
 password=${11}; timeout=${12:-900}; runner=snapintosh
@@ -76,9 +83,11 @@ upload_kdk=$upload_dir/kdk
 upload_template=$upload_dir/golden-policy.img4
 upload_password=$upload_dir/password
 deadline=$(( $(date +%s) + timeout ))
+config=$(qm config "$vmid")
 ip=""
+host_key=""
 while [ "$(date +%s)" -lt "$deadline" ]; do
-  ip=$(qm guest cmd "$vmid" network-get-interfaces 2>/dev/null | python3 -c 'import json,sys
+  ip=$(qm guest cmd "$vmid" network-get-interfaces 2>/dev/null | python3 -I -c 'import ipaddress,json,sys
 try:
     data=json.load(sys.stdin)
 except Exception:
@@ -87,15 +96,37 @@ for iface in data:
     if iface.get("name") == "lo":
         continue
     for address in iface.get("ip-addresses", []):
-        if address.get("ip-address-type") == "ipv4" and not address["ip-address"].startswith("127."):
-            print(address["ip-address"]); raise SystemExit(0)
+        if address.get("ip-address-type") == "ipv4":
+            ip = ipaddress.IPv4Address(address["ip-address"])
+            if not (ip.is_loopback or ip.is_unspecified or ip.is_link_local or ip.is_multicast):
+                print(ip); raise SystemExit(0)
 ' || true)
-  [ -n "$ip" ] && break
+  if [ -n "$ip" ]; then
+    host_key=$(qm guest exec "$vmid" -- /bin/cat /etc/ssh/ssh_host_ed25519_key.pub 2>/dev/null | \
+      python3 -I -c 'import base64,json,sys
+try:
+    response = json.load(sys.stdin)
+    kind, encoded, *_ = response["out-data"].split()
+    raw = base64.b64decode(encoded, validate=True)
+    if (response["exited"] != 1 or response["exitcode"] != 0 or kind != "ssh-ed25519"
+            or len(raw) != 51 or raw[:19] != b"\0\0\0\x0bssh-ed25519\0\0\0 "):
+        sys.exit(1)
+    print(encoded)
+except (KeyError, ValueError):
+    sys.exit(1)
+' || true)
+    [ -z "$host_key" ] || break
+  fi
   sleep 5
 done
-[ -n "$ip" ] || { echo "no guest-agent address for VM $vmid after $timeout s" >&2; exit 1; }
-tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
-opts=(-o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new
+[ -n "$ip" ] && [ -n "$host_key" ] || { echo "No guest-agent address and host key for VM $vmid after $timeout s" >&2; exit 1; }
+[ "$(qm config "$vmid")" = "$config" ] || { echo "Runner configuration changed during SSH verification" >&2; exit 1; }
+umask 077
+tmp=$(mktemp -d /tmp/osx-next-ssh.XXXXXXXX); trap 'rm -rf -- "$tmp"' EXIT
+alias="osx-next-runner-$vmid"
+printf '%s ssh-ed25519 %s\n' "$alias" "$host_key" > "$tmp/known_hosts"
+opts=(-F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes
+      -o HostKeyAlias="$alias" -o HostKeyAlgorithms=ssh-ed25519 -o GlobalKnownHostsFile=/dev/null
       -o UserKnownHostsFile="$tmp/known_hosts" -o ConnectTimeout=10)
 ssh -i "$key" "${opts[@]}" "$runner@$ip" "mkdir -p $upload_dir && chmod 700 $upload_dir"
 [ -z "$ipsw" ] || scp -i "$key" "${opts[@]}" "$ipsw" "$runner@$ip:$upload_ipsw"
@@ -180,7 +211,7 @@ def build_arm64_plan(config: Arm64Config) -> list[PlanStep]:
     steps = [
         _sh("Check snippet storage", _CHECK_SNIPPETS, _SNIPPET_STORAGE),
         PlanStep(title="Make the image folder", argv=["mkdir", "-p", IMAGE_DIR]),
-        _sh("Fetch the Debian 13 cloud image", _FETCH_IMAGE, DEBIAN_IMAGE_URL, DEBIAN_SUMS_URL, image),
+        _sh("Fetch the Debian 13 cloud image", _FETCH_IMAGE, DEBIAN_IMAGE_URL, DEBIAN_IMAGE_SHA512, image, sys.executable),
         PlanStep(title="Create the runner VM", argv=create),
         PlanStep(title="Import the disk", argv=[
             "qm", "set", vmid, "--scsi0", f"{config.storage}:0,import-from={image},discard=on,ssd=1,iothread=1"]),

@@ -498,8 +498,9 @@ def test_an_amd_update_replaces_the_two_kexts_with_no_recovery_and_no_card_remov
     assert res.ok and not [c for c in pve.calls if "hostpci0" in c] and not pve.calls_of("disk")
     assert [s for s in rec.steps if s[1] == "done"] == [(i, "done") for i in ("stop", "snapshot", "replace", "start")]
     script = [r for r in pve.runs if r[0] == "bash"][0][2]
-    assert "replace Lilu.kext" in script and "replace WhateverGreen.kext" in script and script.count("python3 -I -c") == 2 and "mount -o ro" not in script
-    assert script.startswith("{ qm status 9 | grep -q 'status: stopped'")           # the script itself refuses a running Mac
+    assert "replace Lilu.kext" in script and "replace WhateverGreen.kext" in script
+    assert 'oc_open 9 rw &&' in script and script.count('python3 -I -c "$OC_KEXT_PY"') == 2
+    assert "oc_stopped ||" in script
     assert str(tmp_path / "Lilu.zip") in script and amd_target().components["Lilu"]["sha256"] in script
     assert pve.calls_of("start") == [("start", "9")]
     record = engine.read_record(9)

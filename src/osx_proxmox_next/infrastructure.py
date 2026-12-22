@@ -41,6 +41,16 @@ def _kill_group(proc: subprocess.Popen) -> None:
     proc.wait()
 
 
+def privileged_context() -> dict:
+    """Use an explicit command and import environment for host-root operations."""
+    if os.geteuid() != 0:
+        return {}
+    return {
+        "cwd": "/",
+        "env": {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/root", "LC_ALL": "C.UTF-8"},
+    }
+
+
 class ProxmoxAdapter:
     def run(self, argv: list[str]) -> CommandResult:
         try:
@@ -49,7 +59,7 @@ class ProxmoxAdapter:
             # Being detached also means Ctrl+C no longer reaches the child's group, so every exit path below
             # takes the group down itself.
             proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                                    stdin=subprocess.DEVNULL, start_new_session=True)
+                                    stdin=subprocess.DEVNULL, start_new_session=True, **privileged_context())
         except FileNotFoundError:
             return CommandResult(ok=False, returncode=_EXIT_CODE_NOT_FOUND, output=f"Command not found: {argv[0]}")
         try:
@@ -93,7 +103,7 @@ def run_command(cmd: list[str]) -> CommandResult:
     inspect stderr.
     """
     try:
-        proc = subprocess.run(cmd, check=True, capture_output=True)
+        proc = subprocess.run(cmd, check=True, capture_output=True, **privileged_context())
         output = (proc.stdout or b"").decode(errors="replace")
         return CommandResult(ok=True, returncode=0, output=output.strip())
     except subprocess.CalledProcessError:
